@@ -217,6 +217,23 @@ fn coarse_shadow_cut_is_watertight_and_coarser() {
         assert!(batch.shadow.tris <= batch.main.tris, "shadow cut finer than main");
         println!("main {} tris, shadow {} tris", batch.main.tris, batch.shadow.tris);
     }
+    // main frustum = a thin slab |4x| <= 1, shadows unculled: shadow-only subtrees take the
+    // coarser shadow LOD cull and the shadow cut must still be complete and watertight
+    let mut f = frame([0.0, 0.5, 3.0], 1.0, 1.2);
+    f.view_proj[0] = 4.0;
+    f.shadow_tau = 3.0;
+    for _ in 0..2 {
+        select(&a, &mut batch, &f, SEL_MAIN | crate::runtime::SEL_SHADOW | crate::runtime::SEL_FRUSTUM);
+    }
+    let mut sh = batch.shadow.cluster.clone();
+    sh.sort_unstable();
+    let mut f2 = f;
+    f2.tau = 3.0;
+    assert_eq!(sh, reference_cut(&a, &parent, &f2), "frustum-split shadow cut != reference");
+    let (dup, unmatched) = edge_census(&b, &a, &sh);
+    assert_eq!(dup, 0);
+    assert!(unmatched.is_empty());
+    assert!(!batch.main.cluster.is_empty() && batch.main.cluster.len() < reference_cut(&a, &parent, &f).len());
 }
 
 #[test]

@@ -151,6 +151,23 @@ const fmt = (n: number) => (n >= 1e9 ? (n / 1e9).toFixed(2) + ' B' : n >= 1e6 ? 
 // ------------------------------------------------------------------------------------------
 const strata = await Strata.create({ cache: !flag('nocache', false) });
 (window as unknown as { __strata: Strata }).__strata = strata;
+// for scripted measurements (scripts/shot.mjs --eval): GPU-synchronised frame timing
+(window as unknown as { __strataBench: (n: number) => object }).__strataBench = (n: number) => {
+  const gl = renderer.getContext();
+  const px = new Uint8Array(4);
+  const t: number[] = [];
+  const sel: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const t0 = performance.now();
+    strata.update(camera, renderer);
+    sel.push(strata.stats.selectionMs);
+    pipeline.render(scene, camera);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); // wait for the GPU
+    t.push(performance.now() - t0);
+  }
+  const med = (a: number[]) => a.slice().sort((x, y) => x - y)[a.length >> 1];
+  return { frameMsMedian: med(t), frameMsMin: Math.min(...t), selectMsMedian: med(sel), drawn: strata.stats.drawnTriangles, shadow: strata.stats.shadowTriangles };
+};
 strata.enabled = flag('strata', true);
 strata.pixelError = num('error', 1);
 strata.triangleBudget = num('budget', 0);
@@ -366,9 +383,13 @@ window.addEventListener('drop', async (e) => {
   e.preventDefault();
   const file = e.dataTransfer?.files?.[0];
   if (!file || !/\.(glb|gltf)$/i.test(file.name)) return;
+  await virtualizeGlb(await file.arrayBuffer(), file.name);
+});
+
+async function virtualizeGlb(data: ArrayBuffer, name: string): Promise<void> {
   overlay.style.opacity = '1';
-  setProgress(file.name, 0, 'loading');
-  const gltf = await new GLTFLoader().parseAsync(await file.arrayBuffer(), '');
+  setProgress(name, 0, 'loading');
+  const gltf = await new GLTFLoader().parseAsync(data, '');
   const root: Object3D = gltf.scene;
   const box = new Box3().setFromObject(root);
   const size = box.getSize(new Vector3());
@@ -377,7 +398,9 @@ window.addEventListener('drop', async (e) => {
   holder.add(root);
   root.position.set(-(box.min.x + box.max.x) / 2, -box.min.y, -(box.min.z + box.max.z) / 2);
   holder.scale.setScalar(s);
-  holder.position.set(controls.target.x, 0, controls.target.z);
+  // in front of the orbit target (towards the camera), so it does not sit inside the hero spire
+  const toCam = new Vector3().subVectors(camera.position, controls.target).setY(0).normalize().multiplyScalar(5);
+  holder.position.set(controls.target.x + toCam.x, 0, controls.target.z + toCam.z);
   scene.add(holder);
   root.traverse((o) => {
     o.castShadow = true;
@@ -385,11 +408,22 @@ window.addEventListener('drop', async (e) => {
   });
   const { meshes: vm, assets: va } = await strata.virtualize(root, {
     minTriangles: 2000,
-    onProgress: (p, stage) => setProgress(file.name, p, stage),
+    onProgress: (p, stage) => setProgress(name, p, stage),
   });
   const tris = va.reduce((a, x) => a + x.info.weldedTriangles, 0);
-  setProgress(file.name, 1, `${vm.length} meshes · ${fmt(tris)} tris virtualized`);
-});
+  setProgress(name, 1, `${vm.length} meshes · ${fmt(tris)} tris virtualized`);
+}
+
+// ?glbtest=1: export a dense procedural knot to .glb in memory and run it through the same
+// drag-and-drop path (GLTFLoader -> strata.virtualize), to verify it without a binary asset
+if (flag('glbtest', false)) {
+  const { GLTFExporter } = await import('three/addons/exporters/GLTFExporter.js');
+  const { TorusKnotGeometry } = await import('three');
+  const knot = new Mesh(new TorusKnotGeometry(1, 0.32, 1200, 160), new MeshStandardMaterial({ color: 0x8a9bb0, roughness: 0.35, metalness: 0.6 }));
+  knot.name = 'knot';
+  const glb = (await new GLTFExporter().parseAsync(knot, { binary: true })) as ArrayBuffer;
+  await virtualizeGlb(glb, 'knot.glb (384k tris)');
+}
 
 // ------------------------------------------------------------------------------------------
 // frame loop

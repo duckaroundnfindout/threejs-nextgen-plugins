@@ -467,6 +467,8 @@ pub fn select(a: &RtAsset, b: &mut RtBatch, f: &Frame, flags: u32) {
         let (vcx, vcy, vcz) = (F4::splat(co[0]), F4::splat(co[1]), F4::splat(co[2]));
         let vk = F4::splat(k);
         let vtau_cull = F4::splat(sel.tau_lo * 0.99);
+        // shadow-only subtrees can stop at the (coarser) shadow threshold
+        let vtau_cull_s = F4::splat(if split { sel.tau_s * 0.99 } else { sel.tau_lo * 0.99 });
         let vaniso = F4::splat(sel.aniso);
         let vrs = F4::splat(max_s);
         let zero = F4::splat(0.0);
@@ -516,12 +518,14 @@ pub fn select(a: &RtAsset, b: &mut RtBatch, f: &Frame, flags: u32) {
                 dx.mul(dx).add(dy.mul(dy)).add(dz.mul(dz)).sqrt().sub(r.mul(vaniso)).max(zero)
             };
             // every group below is collapsed (too fine to be drawn) -> skip subtree
-            let lod_cull = F4::load(&n.err).mul(vk).le(vtau_cull.mul(d)).bits();
-            let vis = if pvis { sphere_vis4(x, y, z, r).bits() } else { 0 };
-            let svis = if psvis { shadow_vis4(x, y, z, r).bits() } else { 0 };
+            let e = F4::load(&n.err).mul(vk);
+            let lod_cull = e.le(vtau_cull.mul(d)).bits();
+            let lod_cull_s = if split { e.le(vtau_cull_s.mul(d)).bits() } else { lod_cull };
+            let vis = if pvis { sphere_vis4(x, y, z, r).bits() & !lod_cull } else { 0 };
+            let svis = if psvis { shadow_vis4(x, y, z, r).bits() & !lod_cull_s } else { 0 };
             for lane in 0..4 {
                 let child = n.child[lane];
-                if child == EMPTY_CHILD || lod_cull & (1 << lane) != 0 {
+                if child == EMPTY_CHILD {
                     continue;
                 }
                 let v = vis & (1 << lane) != 0;
@@ -535,11 +539,16 @@ pub fn select(a: &RtAsset, b: &mut RtBatch, f: &Frame, flags: u32) {
                 }
                 // ---- leaf: group
                 let g = (-(child + 1)) as u32;
-                // main-collapsed implies shadow-collapsed (tau_s >= tau): nothing to draw
-                if sel.collapsed(g) {
+                // main-collapsed implies shadow-collapsed (tau_s >= tau): nothing to draw.
+                // Shadow-only leaves of a split cut skip the stateful main predicate entirely.
+                let s_open = sv && (!split || !sel.collapsed_s(g));
+                if !v && split {
+                    if !s_open {
+                        continue;
+                    }
+                } else if sel.collapsed(g) {
                     continue;
                 }
-                let s_open = sv && (!split || !sel.collapsed_s(g));
                 let gs = a.gmstart[g as usize] as usize;
                 let gn = a.gmcount[g as usize] as usize;
                 let mut c = gs;
@@ -571,7 +580,7 @@ pub fn select(a: &RtAsset, b: &mut RtBatch, f: &Frame, flags: u32) {
                         let cs = a.cself[ci];
                         let start = (a.istart[ci] * 4) as i32;
                         let cnt = a.icount[ci] as i32;
-                        let main_in = sel.collapsed(cs);
+                        let main_in = (vm & (1 << j) != 0 || !split) && sel.collapsed(cs);
                         if s_open && sm & (1 << j) != 0 && (if split { sel.collapsed_s(cs) } else { main_in }) {
                             b.shadow.emit(start, cnt, inst as u32, ci as u32, merge);
                         }

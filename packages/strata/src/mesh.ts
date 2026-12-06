@@ -77,6 +77,34 @@ function heapU32(w: StrataWasm): Uint32Array {
   return memU32;
 }
 
+/** Per-asset RGBA colour per cluster for the debug views (built once per asset and mode). */
+const debugTables = new WeakMap<StrataAsset, { clusters?: Float32Array; lod?: Float32Array }>();
+function debugColorTable(asset: StrataAsset, mode: StrataDebugMode): Float32Array {
+  let e = debugTables.get(asset);
+  if (!e) debugTables.set(asset, (e = {}));
+  const key = mode === 'lod' ? 'lod' : 'clusters';
+  let t = e[key];
+  if (t) return t;
+  const levels = asset.clusterLevel;
+  const nc = levels.length;
+  const maxL = Math.max(1, asset.info.levels - 1);
+  t = new Float32Array(nc * 4);
+  for (let c = 0; c < nc; c++) {
+    let rgb: [number, number, number];
+    if (key === 'lod') rgb = heat(levels[c] / maxL);
+    else {
+      let h = Math.imul(c ^ 0x9e3779b9, 0x85ebca6b);
+      h ^= h >>> 13;
+      h = Math.imul(h, 0xc2b2ae35);
+      rgb = hsv(((h >>> 0) % 997) / 997, 0.55 + ((h >>> 10) % 100) / 250, 0.95);
+    }
+    t.set(rgb, c * 4);
+    t[c * 4 + 3] = 1;
+  }
+  e[key] = t;
+  return t;
+}
+
 class List {
   starts = new Int32Array(0);
   counts = new Int32Array(0);
@@ -324,25 +352,17 @@ export class StrataMesh extends Mesh<BufferGeometry, Material> implements Strata
     const md = this.debugMatrices.image.data as Float32Array;
     const src = this.gpuMatrices.image.data as Float32Array;
     const cd = this.debugColors.image.data as Float32Array;
-    const levels = this.asset.clusterLevel;
-    const maxL = Math.max(1, this.asset.info.levels - 1);
+    const table = debugColorTable(this.asset, debug);
     for (let d = 0; d < n; d++) {
-      const i = inst[d];
-      md.set(src.subarray(i * 16, i * 16 + 16), d * 16);
-      const c = cl[d];
-      let r: number, g: number, b: number;
-      if (debug === 'lod') {
-        [r, g, b] = heat(levels[c] / maxL);
-      } else {
-        let h = Math.imul(c ^ 0x9e3779b9, 0x85ebca6b);
-        h ^= h >>> 13;
-        h = Math.imul(h, 0xc2b2ae35);
-        [r, g, b] = hsv(((h >>> 0) % 997) / 997, 0.55 + ((h >>> 10) % 100) / 250, 0.95);
-      }
-      cd[d * 4] = r;
-      cd[d * 4 + 1] = g;
-      cd[d * 4 + 2] = b;
-      cd[d * 4 + 3] = 1;
+      const so = inst[d] * 16;
+      const dO = d * 16;
+      for (let k = 0; k < 16; k++) md[dO + k] = src[so + k];
+      const c = cl[d] * 4;
+      const o = d * 4;
+      cd[o] = table[c];
+      cd[o + 1] = table[c + 1];
+      cd[o + 2] = table[c + 2];
+      cd[o + 3] = 1;
     }
     this.debugMatrices.needsUpdate = true;
     this.debugColors.needsUpdate = true;

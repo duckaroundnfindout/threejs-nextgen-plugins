@@ -255,7 +255,7 @@ reports the demo HUD values. FPS is uncapped (`--disable-gpu-vsync`).
 |---|---|---|---|---|
 | ring (arch) | 2.0 M | 32,980 | 15 | 6.1 s |
 | boulder A / B | 2.5 M | 41,4xx | 16 | 7.0 s |
-| spire | 3.0 M | 51,020 | 16 | 8.9 s |
+| spire | 3.0 M | 50,938 | 17 | 8.9 s |
 | mesa terrain (open borders, uvs) | 4.0 M | 67,509 | 16 | 10.4 s |
 | **all five (14.5 M tris)** | | | | **16.4 s wall** |
 
@@ -264,33 +264,53 @@ reports the demo HUD values. FPS is uncapped (`--disable-gpu-vsync`).
 - Blob size is ≈ 33 bytes per source triangle (3 M tris → 99 MB). Most of that is u32 indices
   for all levels (the DAG holds ~2× the source triangles).
 
-**Runtime**, demo scene (622 instances, 1.60 B source triangles):
+**Runtime**, demo scene (622 instances of 5 assets, **1.60 B source triangles**, default knobs:
+τ = 1 px, hysteresis 0.15, shadow frustum culling on, `shadowErrorScale` 2).
+"frame ms" is measured with `window.__strataBench(40)`: `update` + `pipeline.render` +
+a 1-pixel `readPixels` that waits for the GPU, median of 40 frames. The demo's FPS counter is
+rAF-based and is not reliable for GPU-bound brute force runs.
 
-| view | drawn tris | clusters | ranges | shadow tris | select ms | fps |
-|---|---|---|---|---|---|---|
-| mid | 7.3–8.4 M | 65–75 k | 8.7–10 k | see below | 5.8–6.6 | 146–165 |
-| near (hero spire) | 7.6 M | 65 k | 9.4 k | | 7.8 | 125 |
-| far (whole park) | 6.4 M | 58 k | 8.3 k | 3.9 M | 2.1 | 366–449 |
+| view | drawn tris | clusters → ranges | shadow tris | selection ms | frame ms (GPU-synced) |
+|---|---|---|---|---|---|
+| mid | 8.31 M | 75.6 k → 10.9 k | 7.06 M | 3.8 | 5.5 |
+| near (hero spire fills the screen) | 7.80 M | 64.6 k → 9.4 k | 7.81 M | 3.8 | 5.6 |
+| far (whole park) | 6.38 M | 57.6 k → 8.3 k | 0.89 M | 1.9 | 4.2 |
+| ground, `budget=3000000` | 3.00 M (τ auto = 2.13 px) | 27.7 k → 4.1 k | 2.31 M | 2.6 | – |
 
-Shadow list at the mid view (main-camera LOD):
-- no shadow-frustum culling: 33.8 M
-- culled to the sun's 140 m shadow box: 23.2 M
-- RESULT_SHADOWSCALE
+That is 190–250× fewer triangles than the source, in 5 multi-draw calls per pass.
+
+Shadow lists at the mid view (LOD from the main camera):
+
+| shadow options | shadow tris | selection ms (HUD) |
+|---|---|---|
+| no shadow-frustum culling, same cut as main | 33.8 M | 7.9 |
+| culled to the sun's 140 m shadow box, same cut | 23.1 M | 8.2 |
+| culled + `shadowErrorScale` 2 (default) | 7.06 M | 6.7 → 4.3 after the shadow-only LOD cull |
+
+The difference between the scale-2 and scale-1 renders is a mean of 0.02/255 per pixel. In
+the Node micro-benchmark (600 boulder instances, unculled shadows), traversal of shadow-only
+subtrees at the coarser shadow threshold cut selection from 4.1 to 1.85 ms. Main-only
+selection there is 0.97 ms for 33.7 k clusters.
 
 **Strata vs brute force**, same 42-instance central subset (`?subset=1`, 107.8 M source tris),
-mid camera:
+mid camera, GPU-synced:
 
-| | drawn tris | fps | CPU per frame |
-|---|---|---|---|
-| brute force (`strata=0`) | 107.8 M (+107.8 M shadow) | 75 | – |
-| Strata | 3.19 M (+3.86 M shadow) | 516 | 1.5 ms selection |
+| | drawn tris (main + shadow) | frame ms |
+|---|---|---|
+| brute force (`strata=0`) | 107.8 M + 107.8 M | 10.4 |
+| Strata | 3.18 M + 1.27 M | 1.8 (of which 1.1 ms selection) |
 
-The screenshots differ by a mean absolute 0.63/255 per pixel. 0.9% of pixels differ by more
-than 16/255, all sub-pixel shading noise on rock surfaces, with no silhouette changes
-(`shots/strata-ab-diff.png`).
+Strata vs brute force screenshots (before the shadow-scale change) differ by a mean absolute
+0.63/255 per pixel. 0.9% of pixels differ by more than 16/255, all of it sub-pixel shading
+noise on rock surfaces, with no silhouette changes (`shots/strata-ab-diff.png`). With all 622
+instances, brute force would be 3.2 B triangles per frame (main + shadow), which the demo does
+not attempt.
 
-With all 622 instances, brute force would be 1.6 B triangles per pass. That is not measured,
-because it is beyond what the demo tries to draw.
+**Loading / caching**:
+- A cached 400 k-triangle asset comes back from IndexedDB in 26 ms.
+- `strata.load()` of its 13 MB blob takes 0.4 ms (GPU upload happens at first render).
+- A `.glb` with a 384 k-triangle knot, built in memory via `?glbtest=1`, goes through
+  `GLTFLoader` → `strata.virtualize` and renders with its own material.
 
 ## Limitations and known issues
 
@@ -319,16 +339,19 @@ because it is beyond what the demo tries to draw.
   normal bias hides it in the demo.
 - **One cut per `update()`.** A second camera in the same frame (reflection probes etc.) draws
   the main camera's cut.
-- **Main-thread selection cost** is ~O(drawn clusters): 2–8 ms for the 622-instance /
-  1.6 B-triangle demo scene. That is above the 4 ms guideline for very large scenes. Selection
-  is single threaded; it could move to a worker with SharedArrayBuffer, but that needs COOP/COEP
-  headers.
+- **Main-thread selection cost** is ~O(drawn clusters + instances): 1.9–3.8 ms for the
+  622-instance / 1.6 B-triangle demo scene. Bigger scenes or `debug` views go past the 4 ms
+  guideline. Selection is single threaded; it could move to a worker with SharedArrayBuffer,
+  but that needs COOP/COEP headers.
+- **First render after `build`/`load` uploads the whole blob** (positions, normals and indices
+  for all levels) in one `bufferData`. For a 100 MB asset that is a visible hitch. There is no
+  incremental upload.
 - **Not supported**: skinned or morphed meshes, raycasting (`raycast` is a no-op; use
   `asset.createReferenceMesh()`), multi-material meshes in `virtualize`, and per-instance
   colours. Building one asset uses one worker; parallelism is across assets.
 - Indices are u32 for every level.
-- In `debug` modes, merging is off and per-draw textures are rebuilt every frame (~90 fps with
-  5–7 ms selection in the demo). They are for inspection only.
+- In `debug` modes, merging is off and a per-draw matrix and colour texture is rebuilt every
+  frame (≈ 7 ms for 65 k draws in the demo). They are for inspection only.
 - In wireframe debug, `renderer.info.render.triangles` under-reports (three counts the
   multi-draw as one range).
 
