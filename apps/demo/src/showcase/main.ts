@@ -7,7 +7,7 @@ import { Patina } from '@threejs-nextgen/patina';
 import { createDemo } from '../shared/demo';
 import { buildWorld } from './scene';
 import { createCrowd } from './crowd';
-import { createShowcaseUI, type PluginEntry } from './ui';
+import { createShowcaseUI, type PluginEntry } from '../shared/showcase-ui';
 
 const q = new URLSearchParams(location.search);
 const flag = (k: string, d = true) => (q.has(k) ? q.get(k) !== '0' : d);

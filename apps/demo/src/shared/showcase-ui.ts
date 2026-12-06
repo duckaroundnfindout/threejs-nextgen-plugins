@@ -13,6 +13,9 @@ export interface PluginEntry {
 }
 
 export interface ShowcaseUIOptions {
+  /** Scene title and one-line subtitle shown top-left. */
+  title?: string;
+  subtitle?: string;
   plugins: PluginEntry[];
   shots: string[];
   onShot(name: string): void;
@@ -76,7 +79,7 @@ export function createShowcaseUI(o: ShowcaseUIOptions) {
 
   // title + performance
   const top = el('div', 'mm-top'); root.appendChild(top);
-  top.appendChild(el('div', 'mm-title', '<a href="./">← threejs-nextgen</a><h1>Midnight Meet</h1><p>Six plugins, one scene. Switch them off to see what each one does.</p>'));
+  top.appendChild(el('div', 'mm-title', `<a href="./">← threejs-nextgen</a><h1>${o.title ?? 'Midnight Meet'}</h1><p>${o.subtitle ?? 'Six plugins, one scene. Switch them off to see what each one does.'}</p>`));
   const perf = el('div', 'mm-perf mm-glass', '<div><b data-k="fps">–</b><span>fps</span></div><div><b data-k="ms">–</b><span>frame ms</span></div><div><b data-k="res">–</b><span>internal res</span></div><div><b data-k="tris">–</b><span>triangles</span></div>');
   top.appendChild(perf);
   const pf = (k: string) => perf.querySelector(`[data-k="${k}"]`) as HTMLElement;

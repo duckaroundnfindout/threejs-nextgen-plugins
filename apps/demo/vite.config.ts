@@ -1,7 +1,9 @@
 import { defineConfig } from 'vite';
 import { resolve } from 'node:path';
+import { existsSync } from 'node:fs';
 
-const pages = ['index', 'strata', 'lumina', 'atmos', 'horde', 'showcase', 'lens', 'patina'];
+const pages = ['index', 'strata', 'lumina', 'atmos', 'horde', 'showcase', 'lens', 'patina', 'canyon', 'verdant']
+  .filter((p) => existsSync(resolve(__dirname, `${p}.html`)));
 
 export default defineConfig({
   base: './',
