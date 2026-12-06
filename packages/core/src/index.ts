@@ -68,6 +68,18 @@ export interface FrameContext {
   /** True when `depthTexture` was rendered this frame (prepass or main pass). */
   depthIsCurrent: boolean;
 
+  /**
+   * Thin G-buffer written by the main forward pass itself (no extra geometry pass), present
+   * when the pipeline was created with `gbuffer: true` (default). In `prepare()` these hold the
+   * PREVIOUS frame; in `render()` the current frame.
+   *   normalTexture  RGBA16F  xyz = view-space normal (0,0,0 = "no normal": unlit / custom shader,
+   *                           fall back to viewNormalFromDepth), a = perceptual roughness
+   *   albedoTexture  RGBA8    rgb = base colour (linear), a = metalness
+   * Sky / background pixels contain the clear colour: always test depth >= 1.0 first.
+   */
+  normalTexture: Texture | null;
+  albedoTexture: Texture | null;
+
   near: number;
   far: number;
   view: Matrix4;
@@ -336,7 +348,69 @@ void main() {
 // Pipeline
 // ---------------------------------------------------------------------------------------------
 
+/**
+ * G-buffer outputs for custom ShaderMaterials (GLSL3). Built-in three materials are patched
+ * automatically by the pipeline; a custom opaque shader that wants to receive GI / reflections
+ * should paste this into its fragment shader and write both outputs:
+ *   gNormalRoughness = vec4(viewNormal, roughness);  gAlbedoMetal = vec4(albedo, metalness);
+ * Unlit / emissive shaders should write vec4(0,0,0,1) and vec4(0).
+ * Blended (transparent) shaders should write vec4(0) to both so they leave the G-buffer intact.
+ */
+export const GBUFFER_FRAG_DECL = /* glsl */ `
+layout(location = 1) out highp vec4 gNormalRoughness;
+layout(location = 2) out highp vec4 gAlbedoMetal;
+`;
+
+const GBUFFER_WRITE_OPAQUE = /* glsl */ `
+#if defined( STANDARD )
+  gNormalRoughness = vec4( normalize( normal ), roughnessFactor );
+  gAlbedoMetal = vec4( diffuseColor.rgb, metalnessFactor );
+#elif defined( LAMBERT ) || defined( PHONG ) || defined( TOON )
+  gNormalRoughness = vec4( normalize( normal ), 1.0 );
+  gAlbedoMetal = vec4( diffuseColor.rgb, 0.0 );
+#else
+  gNormalRoughness = vec4( 0.0, 0.0, 0.0, 1.0 );
+  gAlbedoMetal = vec4( 0.0 );
+#endif
+`;
+const GBUFFER_WRITE_BLENDED = /* glsl */ `
+  gNormalRoughness = vec4( 0.0 );
+  gAlbedoMetal = vec4( 0.0 );
+`;
+
+const patchedMaterials = new WeakSet<Material>();
+
+/**
+ * Make a built-in three material (Standard/Physical/Lambert/Phong/Toon/Basic) write the thin
+ * G-buffer. Idempotent. Chains with any existing `onBeforeCompile`. The pipeline calls this
+ * for every mesh material it sees; call it yourself only if you assign `onBeforeCompile`
+ * AFTER the material was first rendered through the pipeline.
+ */
+export function patchMaterialForGBuffer(material: Material): void {
+  if (patchedMaterials.has(material)) return;
+  patchedMaterials.add(material);
+  const m = material as Material & { isShaderMaterial?: boolean; isRawShaderMaterial?: boolean };
+  if (m.isShaderMaterial || m.isRawShaderMaterial) return; // custom shaders opt in via GBUFFER_FRAG_DECL
+  const prevCompile = material.onBeforeCompile;
+  const prevKey = material.customProgramCacheKey;
+  material.onBeforeCompile = function (shader, renderer) {
+    prevCompile.call(this, shader, renderer);
+    const fs = shader.fragmentShader;
+    if (fs.includes('gNormalRoughness') || !fs.includes('#include <dithering_fragment>')) return;
+    const write = this.transparent ? GBUFFER_WRITE_BLENDED : GBUFFER_WRITE_OPAQUE;
+    shader.fragmentShader = fs
+      .replace('void main() {', GBUFFER_FRAG_DECL + 'void main() {')
+      .replace('#include <dithering_fragment>', '#include <dithering_fragment>\n' + write);
+  };
+  material.customProgramCacheKey = function () {
+    return prevKey.call(this) + '|ngG' + (this.transparent ? 't' : 'o');
+  };
+  material.needsUpdate = true;
+}
+
 export interface PipelineOptions {
+  /** Write the thin G-buffer (view normal + roughness, albedo + metalness) from the main pass. Default true. */
+  gbuffer?: boolean;
   /** Internal resolution multiplier (0.25..2). Lower = faster. Default 1. */
   renderScale?: number;
   /** MSAA samples for the main scene pass. Default 0 (effects usually prefer temporal AA). */
@@ -378,6 +452,7 @@ export class NextGenPipeline {
   frameTimeMs = 16.7;
 
   private readonly samples: number;
+  private readonly gbuffer: boolean;
   private sceneTarget: WebGLRenderTarget;
   private prepassTarget: WebGLRenderTarget | null = null;
   private pingPong: [WebGLRenderTarget, WebGLRenderTarget] | null = null;
@@ -399,6 +474,7 @@ export class NextGenPipeline {
     this.renderer = renderer;
     this.renderScale = options.renderScale ?? 1;
     this.samples = options.samples ?? 0;
+    this.gbuffer = options.gbuffer ?? true;
     this.toneMapping = options.toneMapping ?? 'agx';
     this.exposure = options.exposure ?? 1;
     this.targetFps = options.targetFps;
@@ -432,6 +508,8 @@ export class NextGenPipeline {
       frame: 0,
       depthTexture: this.sceneTarget.depthTexture as DepthTexture,
       depthIsCurrent: false,
+      normalTexture: this.gbuffer ? this.sceneTarget.textures[1] : null,
+      albedoTexture: this.gbuffer ? this.sceneTarget.textures[2] : null,
       near: 0.1,
       far: 1000,
       view: new Matrix4(),
@@ -512,6 +590,8 @@ export class NextGenPipeline {
     renderer.toneMapping = NoToneMapping;
     renderer.autoClear = true;
 
+    if (this.gbuffer) scene.traverseVisible(patchVisit);
+
     // 1. optional depth prepass
     if (active.some((e) => e.needsDepthPrepass)) {
       this.renderDepthPrepass(scene, camera);
@@ -574,7 +654,7 @@ export class NextGenPipeline {
   private makeSceneTarget(w: number, h: number, samples: number): WebGLRenderTarget {
     const depthTexture = new DepthTexture(w, h, FloatType);
     depthTexture.minFilter = depthTexture.magFilter = NearestFilter;
-    return new WebGLRenderTarget(w, h, {
+    const target = new WebGLRenderTarget(w, h, {
       type: HalfFloatType,
       format: RGBAFormat,
       minFilter: LinearFilter,
@@ -583,7 +663,17 @@ export class NextGenPipeline {
       depthTexture,
       samples,
       generateMipmaps: false,
+      count: this.gbuffer ? 3 : 1,
     });
+    if (this.gbuffer) {
+      const [, normal, albedo] = target.textures;
+      normal.name = 'nextgen.normalRoughness';
+      normal.minFilter = normal.magFilter = NearestFilter;
+      albedo.name = 'nextgen.albedoMetal';
+      albedo.type = UnsignedByteType;
+      albedo.minFilter = albedo.magFilter = NearestFilter;
+    }
+    return target;
   }
 
   private ensurePingPong(): [WebGLRenderTarget, WebGLRenderTarget] {
@@ -683,6 +773,13 @@ export class NextGenPipeline {
     swapped.length = 0;
     hidden.length = 0;
   }
+}
+
+function patchVisit(obj: Object3D): void {
+  const material = (obj as Mesh).material as Material | Material[] | undefined;
+  if (!material || !(obj as unknown as { isMesh?: boolean }).isMesh) return;
+  if (Array.isArray(material)) for (const m of material) patchMaterialForGBuffer(m);
+  else patchMaterialForGBuffer(material);
 }
 
 // ---------------------------------------------------------------------------------------------

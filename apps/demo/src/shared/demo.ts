@@ -38,6 +38,7 @@ export function createDemo(options: DemoOptions): Demo {
   renderer.setSize(window.innerWidth, window.innerHeight);
   renderer.outputColorSpace = SRGBColorSpace;
   renderer.toneMapping = ACESFilmicToneMapping;
+  renderer.info.autoReset = false; // count draw calls across all passes of a frame
 
   const scene = new Scene();
   const camera = new PerspectiveCamera(options.fov ?? 55, window.innerWidth / window.innerHeight, options.near ?? 0.1, options.far ?? 2000);
@@ -82,6 +83,7 @@ export function createDemo(options: DemoOptions): Demo {
         const dt = Math.min(clock.getDelta(), 0.1);
         const t0 = performance.now();
         controls.update();
+        renderer.info.reset();
         frame(dt, clock.getElapsed());
         ms += (performance.now() - t0 - ms) * 0.1;
         frames++; acc += dt; hudTimer += dt;
