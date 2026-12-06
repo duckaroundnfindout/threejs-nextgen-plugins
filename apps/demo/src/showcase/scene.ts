@@ -11,6 +11,7 @@ import type { Material, Scene } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { buildSkyline } from './backdrop';
+import { buildDetails, corrugationTexture } from './details';
 
 /** Car models looked for in public/showcase (car_<name>.glb). */
 export const CAR_NAMES = ['hatch', 'ev', 'apex', 'vandal', 'pocket'];
@@ -191,11 +192,7 @@ export async function buildWorld(scene: Scene, onProgress?: (msg: string) => voi
   }
 
   // ---- shop ------------------------------------------------------------------------------------
-  solid(new BoxGeometry(22, 5.2, 8), brick, 0, 2.6, -19.5);
   solid(new BoxGeometry(22.6, 0.4, 8.6), darkMetal, 0, 5.4, -19.5);
-  obstacles.push([0, -19.5, 11, 4, 0]);
-  const windowMat = emissive(0xffd9a0, 3.2); neon.push(windowMat);
-  for (const px of [-7.5, -2.5, 2.5, 7.5]) add(new Mesh(new PlaneGeometry(4.2, 2.6), windowMat), px, 1.9, -15.48);
   const sign1 = neonSign('NIGHT SHIFT', '#ff2aa0', 9, 1.7); add(sign1.mesh, 0, 6.6, -15.6); neon.push(sign1.material);
   solid(new BoxGeometry(9.4, 2.0, 0.2), darkMetal, 0, 6.6, -15.75);
   const sign2 = neonSign('OPEN 24H', '#30e8ff', 3.4, 0.9); add(sign2.mesh, -7.5, 4.2, -15.46); neon.push(sign2.material);
@@ -208,27 +205,12 @@ export async function buildWorld(scene: Scene, onProgress?: (msg: string) => voi
   const totem2 = neonSign('TONIGHT', '#ff4040', 2.3, 0.8); totem2.mesh.rotation.y = Math.PI / 2; add(totem2.mesh, -15.72, 6.9, 1.5); neon.push(totem2.material);
   obstacles.push([-16, 1.5, 0.5, 0.5, 0]);
 
-  // ---- light poles -------------------------------------------------------------------------------
-  const lampMat = emissive(0xffc27a, 14); neon.push(lampMat);
-  for (const [px, pz] of [[-18, 11], [18, 11], [-18, 23], [18, 23], [0, 24], [19, -6]] as const) {
-    solid(new CylinderGeometry(0.09, 0.13, 8, 10), darkMetal, px, 4, pz);
-    const dir = px === 0 ? 0 : -Math.sign(px);
-    solid(new BoxGeometry(dir === 0 ? 0.3 : 1.6, 0.12, dir === 0 ? 1.6 : 0.3), darkMetal, px + dir * 0.7, 8, pz - (dir === 0 ? 0.7 : 0));
-    add(new Mesh(new BoxGeometry(dir === 0 ? 0.26 : 0.8, 0.06, dir === 0 ? 0.8 : 0.26), lampMat), px + dir * 1.1, 7.92, pz - (dir === 0 ? 1.1 : 0));
-    const pl = new PointLight(0xffc27a, 420, 34, 1.8); pl.position.set(px + dir * 1.1, 7.6, pz - (dir === 0 ? 1.1 : 0)); scene.add(pl); practicalLights.push(pl);
-    obstacles.push([px, pz, 0.25, 0.25, 0]);
-  }
-
   // ---- props: barriers, cones, containers -------------------------------------------------------
-  const barrierMat = new MeshStandardMaterial({ color: 0xb9b9bb, roughness: 0.8 });
-  for (let i = -3; i <= 3; i++) { solid(new BoxGeometry(3.6, 0.8, 0.5), barrierMat, i * 3.8, 0.4, 26.5); }
-  obstacles.push([0, 26.5, 13.5, 0.4, 0]);
-  const cont1 = new MeshStandardMaterial({ color: 0x1d5a8a, roughness: 0.6, metalness: 0.5 });
-  const cont2 = new MeshStandardMaterial({ color: 0x9a3a16, roughness: 0.6, metalness: 0.5 });
+  const corr = corrugationTexture();
+  const cont1 = new MeshStandardMaterial({ color: 0x1d5a8a, roughness: 0.6, metalness: 0.5, bumpMap: corr, bumpScale: 6 });
+  const cont2 = new MeshStandardMaterial({ color: 0x9a3a16, roughness: 0.6, metalness: 0.5, bumpMap: corr, bumpScale: 6 });
   solid(new BoxGeometry(2.5, 2.6, 6.1), cont1, 21, 1.3, 14); solid(new BoxGeometry(2.5, 2.6, 6.1), cont2, 21, 3.9, 14.6);
   solid(new BoxGeometry(2.5, 2.6, 6.1), cont2, -21.5, 1.3, 17); obstacles.push([21, 14.3, 1.4, 3.4, 0], [-21.5, 17, 1.4, 3.2, 0]);
-  const coneMat = new MeshStandardMaterial({ color: 0xff5a10, roughness: 0.6 });
-  for (const [px, pz] of [[-11.5, 1.5], [11.5, 1.5], [-12.2, 9], [12.2, 9.5], [9.6, 21.5]] as const) solid(new CylinderGeometry(0.04, 0.2, 0.62, 12), coneMat, px, 0.31, pz);
   // light bars on tripods flanking the hero spot (classic meet lighting)
   const barMat = emissive(0xd8e6ff, 16); neon.push(barMat);
   for (const [px, pz, ry] of [[-6.5, 11.5, 0.5], [6.5, 11.5, -0.5]] as const) {
@@ -237,6 +219,7 @@ export async function buildWorld(scene: Scene, onProgress?: (msg: string) => voi
   }
 
   buildSkyline(scene);
+  buildDetails(scene, { neon, practicalLights, obstacles });
 
   // ---- cars --------------------------------------------------------------------------------------
   onProgress?.('loading cars');
@@ -253,7 +236,7 @@ export async function buildWorld(scene: Scene, onProgress?: (msg: string) => voi
 
   // [x, z, yaw (0 = facing +X), paint]; models are dealt round-robin, hero first.
   const layout: Array<[number, number, number, number]> = [
-    [0, 11.2, Math.PI * 0.5 + 0.35, 0],      // hero, centre stage between the light bars
+    [0, 11.2, -Math.PI * 0.5 + 0.5, 0],      // hero, centre stage between the light bars
     [-6.4, 6.0, Math.PI / 2, 1], [-9.6, 6.1, Math.PI / 2 + 0.04, 4], [-12.8, 5.9, Math.PI / 2, 3],
     [6.4, 6.0, Math.PI / 2, 5], [9.6, 6.1, Math.PI / 2 - 0.05, 2], [12.8, 6.0, Math.PI / 2, 7],
     [-8.0, 17.0, -Math.PI / 2, 9], [-11.2, 17.1, -Math.PI / 2, 8], [8.0, 17.0, -Math.PI / 2 + 0.06, 6],
