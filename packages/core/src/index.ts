@@ -396,11 +396,14 @@ export function patchMaterialForGBuffer(material: Material): void {
   material.onBeforeCompile = function (shader, renderer) {
     prevCompile.call(this, shader, renderer);
     const fs = shader.fragmentShader;
-    if (fs.includes('gNormalRoughness') || !fs.includes('#include <dithering_fragment>')) return;
+    if (fs.includes('gNormalRoughness')) return;
     const write = this.transparent ? GBUFFER_WRITE_BLENDED : GBUFFER_WRITE_OPAQUE;
-    shader.fragmentShader = fs
-      .replace('void main() {', GBUFFER_FRAG_DECL + 'void main() {')
-      .replace('#include <dithering_fragment>', '#include <dithering_fragment>\n' + write);
+    // Every shader drawn into the MRT scene target must write all outputs (lines, points and
+    // sprites included), so append to the very end of main() rather than relying on a chunk.
+    const end = fs.lastIndexOf('}');
+    const mainAt = fs.indexOf('void main()');
+    if (end < 0 || mainAt < 0) return;
+    shader.fragmentShader = fs.slice(0, mainAt) + GBUFFER_FRAG_DECL + fs.slice(mainAt, end) + write + fs.slice(end);
   };
   material.customProgramCacheKey = function () {
     return prevKey.call(this) + '|ngG' + (this.transparent ? 't' : 'o');
@@ -777,7 +780,7 @@ export class NextGenPipeline {
 
 function patchVisit(obj: Object3D): void {
   const material = (obj as Mesh).material as Material | Material[] | undefined;
-  if (!material || !(obj as unknown as { isMesh?: boolean }).isMesh) return;
+  if (!material) return;
   if (Array.isArray(material)) for (const m of material) patchMaterialForGBuffer(m);
   else patchMaterialForGBuffer(material);
 }

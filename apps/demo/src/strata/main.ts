@@ -1,3 +1,439 @@
+/**
+ * Strata demo: a desert sculpture park of procedurally generated, multi-million-triangle rocks,
+ * spires, rings and mesas, scattered by the hundreds (1-2 billion source triangles) and rendered
+ * through Strata's cluster-DAG cut (a few million triangles, one draw per asset).
+ *
+ * URL params: strata=0|1  debug=clusters|lod|wireframe  freeze=1  error=<px>  budget=<tris>
+ *             instances=<scale>  detail=<scale>  subset=1  cam=near|mid|far|top  shadows=0
+ *             prepass=1  hyst=<h>  nocache=1  cull=0  backface=0  shadowcull=0
+ *             shadowscale=<x>
+ */
+import {
+  CameraHelper,
+  CanvasTexture,
+  Color,
+  DirectionalLight,
+  FogExp2,
+  HemisphereLight,
+  MathUtils,
+  Matrix4,
+  Mesh,
+  MeshStandardMaterial,
+  PCFShadowMap,
+  PerspectiveCamera,
+  PlaneGeometry,
+  Quaternion,
+  RepeatWrapping,
+  SRGBColorSpace,
+  Vector3,
+  Box3,
+  Group,
+  type Object3D,
+} from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { NextGenPipeline, type Effect } from '@threejs-nextgen/core';
+import { Strata, StrataMesh, clearStrataCache, type StrataAsset, type StrataDebugMode, type ProceduralKind } from '@threejs-nextgen/strata';
 import { createDemo } from '../shared/demo';
-const demo = createDemo({ title: 'Showcase', subtitle: 'Coming together…' });
-demo.start(() => demo.renderer.render(demo.scene, demo.camera));
+
+const q = new URLSearchParams(location.search);
+const num = (k: string, d: number) => (q.has(k) ? Number(q.get(k)) : d);
+const flag = (k: string, d: boolean) => (q.has(k) ? q.get(k) !== '0' && q.get(k) !== 'false' : d);
+
+const demo = createDemo({
+  title: 'Strata',
+  subtitle: 'Virtualized micro-polygon geometry: a billion-triangle sculpture park, cut per frame from a cluster DAG in WASM and drawn with one multi-draw per asset.',
+  fov: 50,
+  near: 0.05,
+  far: 4000,
+});
+const { renderer, scene, camera, controls, gui } = demo;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = PCFShadowMap;
+
+const pipeline = new NextGenPipeline(renderer, { toneMapping: 'agx', exposure: 1.05 });
+// A do-nothing effect that requests the core depth prepass, so the A/B of StrataMesh inside the
+// prepass (MeshDepthMaterial swap) can be verified live.
+const prepassProbe: Effect = { name: 'prepass-probe', enabled: flag('prepass', false), needsDepthPrepass: true, dispose() {} };
+pipeline.addEffect(prepassProbe);
+
+// ------------------------------------------------------------------------------------------
+// environment
+// ------------------------------------------------------------------------------------------
+const skyColor = new Color(0.62, 0.68, 0.78);
+scene.background = skyColor.clone();
+scene.fog = new FogExp2(new Color(0.7, 0.66, 0.62), 0.0022);
+
+const hemi = new HemisphereLight(new Color(0.75, 0.82, 1.0), new Color(0.55, 0.42, 0.3), 0.9);
+scene.add(hemi);
+const sun = new DirectionalLight(new Color(1.0, 0.86, 0.7), 3.2);
+sun.castShadow = true;
+sun.shadow.mapSize.set(4096, 4096);
+sun.shadow.bias = -0.0002;
+sun.shadow.normalBias = 0.03;
+const sunDir = new Vector3(-0.55, 0.42, -0.72).normalize();
+const SH = 70;
+Object.assign(sun.shadow.camera, { left: -SH, right: SH, top: SH, bottom: -SH, near: 1, far: 600 });
+scene.add(sun, sun.target);
+
+function sandTexture(): CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = c.height = 512;
+  const g = c.getContext('2d')!;
+  const img = g.createImageData(512, 512);
+  let s = 1234567;
+  const rnd = () => ((s = (s * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
+  for (let i = 0; i < 512 * 512; i++) {
+    const x = i % 512;
+    const y = (i / 512) | 0;
+    // tileable (integer frequencies over 512 px), wandering dune ripples
+    const T = (Math.PI * 2) / 512;
+    const ripple = Math.sin(T * (23 * x + 4 * y) + 1.6 * Math.sin(T * 3 * y) + 1.1 * Math.sin(T * (2 * x + 5 * y))) * 0.5 + 0.5;
+    const v = 0.82 + 0.1 * ripple + 0.12 * (rnd() - 0.5);
+    img.data[i * 4] = 205 * v;
+    img.data[i * 4 + 1] = 170 * v;
+    img.data[i * 4 + 2] = 128 * v;
+    img.data[i * 4 + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  const t = new CanvasTexture(c);
+  t.wrapS = t.wrapT = RepeatWrapping;
+  t.repeat.set(500, 500);
+  t.colorSpace = SRGBColorSpace;
+  t.anisotropy = 8;
+  return t;
+}
+const ground = new Mesh(new PlaneGeometry(4000, 4000), new MeshStandardMaterial({ map: sandTexture(), roughness: 0.95 }));
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// ------------------------------------------------------------------------------------------
+// camera presets
+// ------------------------------------------------------------------------------------------
+const presets: Record<string, [number[], number[]]> = {
+  near: [[3.2, 1.6, 4.4], [0.4, 1.3, 0]],
+  mid: [[22, 9, 30], [0, 2.5, 0]],
+  far: [[95, 42, 125], [0, 0, -10]],
+  top: [[0.01, 260, 0], [0, 0, 0]],
+  ground: [[-14, 1.2, 22], [6, 3, -10]],
+};
+function setCam(name: string) {
+  const p = presets[name] ?? presets.mid;
+  camera.position.set(p[0][0], p[0][1], p[0][2]);
+  controls.target.set(p[1][0], p[1][1], p[1][2]);
+  controls.update();
+}
+setCam(q.get('cam') ?? 'mid');
+
+// ------------------------------------------------------------------------------------------
+// progress overlay
+// ------------------------------------------------------------------------------------------
+const overlay = document.createElement('div');
+overlay.style.cssText =
+  'position:fixed;right:16px;bottom:12px;z-index:6;font:11px/1.5 ui-monospace,Menlo,monospace;background:#000a;backdrop-filter:blur(8px);padding:8px 12px;border-radius:8px;border:1px solid #fff1;min-width:300px';
+document.body.appendChild(overlay);
+const bars = new Map<string, HTMLDivElement>();
+function setProgress(name: string, p: number, label: string) {
+  let el = bars.get(name);
+  if (!el) {
+    el = document.createElement('div');
+    overlay.appendChild(el);
+    bars.set(name, el);
+  }
+  const pct = Math.round(p * 100);
+  el.innerHTML = `<div style="display:flex;justify-content:space-between;gap:12px"><span>${name}</span><span style="opacity:.7">${label}</span></div><div style="height:3px;background:#fff2;border-radius:2px;margin:2px 0 6px"><div style="height:3px;width:${pct}%;background:var(--ng-accent);border-radius:2px"></div></div>`;
+}
+
+const fmt = (n: number) => (n >= 1e9 ? (n / 1e9).toFixed(2) + ' B' : n >= 1e6 ? (n / 1e6).toFixed(2) + ' M' : n >= 1e3 ? (n / 1e3).toFixed(1) + ' k' : String(Math.round(n)));
+
+// ------------------------------------------------------------------------------------------
+// strata
+// ------------------------------------------------------------------------------------------
+const strata = await Strata.create({ cache: !flag('nocache', false) });
+(window as unknown as { __strata: Strata }).__strata = strata;
+strata.enabled = flag('strata', true);
+strata.pixelError = num('error', 1);
+strata.triangleBudget = num('budget', 0);
+strata.hysteresis = num('hyst', 0.15);
+strata.frustumCulling = flag('cull', true);
+strata.backfaceCulling = flag('backface', true);
+strata.shadows = flag('shadows', true);
+strata.debug = (q.get('debug') as StrataDebugMode) ?? 'none';
+sun.castShadow = strata.shadows;
+// cull the shadow cut against the sun's shadow camera (LOD still comes from the main camera)
+strata.shadowLight = flag('shadowcull', true) ? sun : null;
+strata.shadowErrorScale = num('shadowscale', 2);
+
+const detail = num('detail', 1);
+interface Kind {
+  name: string;
+  kind: ProceduralKind;
+  seed: number;
+  tris: number;
+  base: number; // instance count at scale 1
+  radius: number; // footprint radius at scale 1
+  scale: [number, number];
+  ring: [number, number]; // placement radius range
+  tilt: number;
+  stretch?: [number, number, number];
+}
+const kinds: Kind[] = [
+  { name: 'boulder A', kind: 'boulder', seed: 3, tris: 2_500_000, base: 260, radius: 1.3, scale: [0.5, 3.2], ring: [3, 150], tilt: 0.25 },
+  { name: 'boulder B', kind: 'boulder', seed: 17, tris: 2_500_000, base: 260, radius: 1.3, scale: [0.5, 3.0], ring: [3, 150], tilt: 0.3 },
+  { name: 'spire', kind: 'spire', seed: 5, tris: 3_000_000, base: 70, radius: 0.7, scale: [0.8, 4.5], ring: [6, 150], tilt: 0.06 },
+  { name: 'ring', kind: 'ring', seed: 9, tris: 2_000_000, base: 18, radius: 1.5, scale: [1.2, 3.2], ring: [9, 120], tilt: 0.0 },
+  { name: 'mesa', kind: 'terrain', seed: 11, tris: 4_000_000, base: 14, radius: 40, scale: [1, 1], ring: [170, 330], tilt: 0.0, stretch: [42, 34, 42] },
+];
+
+const material = new MeshStandardMaterial({ vertexColors: true, roughness: 0.88, metalness: 0.0 });
+const meshes: StrataMesh[] = [];
+const transforms: Matrix4[][] = [];
+const assets: StrataAsset[] = [];
+let totalBuildMs = 0;
+let maxBuildMs = 0;
+let anyCached = false;
+
+// deterministic scatter with rejection against already placed footprints (central first)
+function scatter(): void {
+  let s = 99991;
+  const rnd = () => ((s = (s * 16807) % 2147483647) / 2147483647);
+  const placed: Array<[number, number, number]> = [];
+  const free = (x: number, z: number, r: number) => placed.every(([px, pz, pr]) => (x - px) ** 2 + (z - pz) ** 2 > (r + pr) ** 2);
+  kinds.forEach((k, ki) => {
+    const list: Matrix4[] = [];
+    const max = Math.ceil(k.base * 2);
+    // hero pieces near the origin for the 'near' / 'mid' presets
+    if (ki === 2) list.push(compose(0, 0, 0, 0.2, 0, 3.4, 1, 0));
+    if (ki === 0) list.push(compose(-3.5, 0, 3.0, 1.1, 0.08, 2.2, 1, 0));
+    if (ki === 3) list.push(compose(9, 0, -6, 0.6, 0, 2.4, 1, 0));
+    for (const m of list) placed.push([m.elements[12], m.elements[14], k.radius * 2.2]);
+    let tries = 0;
+    while (list.length < max && tries++ < max * 60) {
+      const t = rnd();
+      const r = k.ring[0] + (k.ring[1] - k.ring[0]) * Math.sqrt(t);
+      const a = rnd() * Math.PI * 2;
+      const x = Math.cos(a) * r;
+      const z = Math.sin(a) * r;
+      const sc = k.scale[0] * Math.pow(k.scale[1] / k.scale[0], Math.pow(rnd(), 1.6));
+      if (!free(x, z, k.radius * sc)) continue;
+      placed.push([x, z, k.radius * sc]);
+      list.push(compose(x, 0, z, rnd() * Math.PI * 2, (rnd() - 0.5) * k.tilt, sc, rnd(), ki));
+    }
+    // central first: low instance counts / A-B subsets stay around the camera
+    list.sort((a, b) => Math.hypot(a.elements[12], a.elements[14]) - Math.hypot(b.elements[12], b.elements[14]));
+    transforms.push(list);
+  });
+}
+const _q = new Quaternion();
+function compose(x: number, y: number, z: number, yaw: number, tilt: number, s: number, r: number, ki: number): Matrix4 {
+  const k = kinds[ki];
+  const st = k.stretch ?? [1, 1, 1];
+  const m = new Matrix4();
+  _q.setFromAxisAngle(new Vector3(Math.cos(r * 6.28), 0, Math.sin(r * 6.28)), tilt);
+  const yawQ = new Quaternion().setFromAxisAngle(new Vector3(0, 1, 0), yaw);
+  m.compose(new Vector3(x, y - (k.kind === 'boulder' ? 0.08 * s : 0), z), _q.multiply(yawQ), new Vector3(s * st[0], s * st[1], s * st[2]));
+  return m;
+}
+scatter();
+
+const params = {
+  strata: strata.enabled,
+  pixelError: strata.pixelError,
+  budgetOn: strata.triangleBudget > 0,
+  budget: strata.triangleBudget > 0 ? strata.triangleBudget : 4_000_000,
+  hysteresis: strata.hysteresis,
+  freeze: false,
+  frustum: strata.frustumCulling,
+  backface: strata.backfaceCulling,
+  shadows: strata.shadows,
+  shadowCull: strata.shadowLight !== null,
+  shadowScale: strata.shadowErrorScale,
+  debug: strata.debug,
+  instances: num('instances', 1),
+  subset: flag('subset', false),
+  prepass: prepassProbe.enabled,
+  camera: q.get('cam') ?? 'mid',
+};
+
+/** Instance count per kind for the current settings (A/B subset caps full-res triangles). */
+function countFor(ki: number): number {
+  const k = kinds[ki];
+  const n = Math.min(transforms[ki].length, Math.round(k.base * params.instances));
+  if (params.subset || !params.strata) {
+    // a fixed central subset, identical for Strata on/off: ~120M full-res triangles in total
+    const caps = [16, 16, 6, 3, 1];
+    return Math.min(n, caps[ki]);
+  }
+  return n;
+}
+function applyInstances(): void {
+  meshes.forEach((m, ki) => {
+    if (!m) return;
+    const n = Math.max(1, countFor(ki));
+    m.setInstanceCount(n);
+    for (let i = 0; i < n; i++) m.setMatrixAt(i, transforms[ki][i]);
+    m.visible = countFor(ki) > 0;
+  });
+}
+
+// build everything in parallel (workers), add meshes as they arrive
+const t0 = performance.now();
+await Promise.all(
+  kinds.map(async (k, ki) => {
+    const tris = Math.round(k.tris * detail);
+    setProgress(k.name, 0, `${fmt(tris)} tris · queued`);
+    const asset = await strata.generate(
+      { kind: k.kind, seed: k.seed, triangles: tris },
+      { onProgress: (p, stage) => setProgress(k.name, p, `${fmt(tris)} tris · ${stage}`) },
+    );
+    assets[ki] = asset;
+    totalBuildMs += asset.info.buildMs;
+    maxBuildMs = Math.max(maxBuildMs, asset.info.buildMs);
+    anyCached ||= asset.info.cached;
+    const mesh = new StrataMesh(asset, material, 1);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.name = k.name;
+    meshes[ki] = mesh;
+    scene.add(mesh);
+    applyInstances();
+    const i = asset.info;
+    setProgress(
+      k.name,
+      1,
+      `${fmt(i.weldedTriangles)} → ${i.clusterCount.toLocaleString()} clusters · ${i.levels} lv · ${i.cached ? 'cache' : (i.buildMs / 1000).toFixed(1) + ' s'}`,
+    );
+  }),
+);
+const wallMs = performance.now() - t0;
+setTimeout(() => (overlay.style.opacity = '0.55'), 4000);
+
+// ------------------------------------------------------------------------------------------
+// GUI
+// ------------------------------------------------------------------------------------------
+const fs = gui.addFolder('Strata');
+fs.add(params, 'strata').name('enabled (off = brute force)').onChange((v: boolean) => {
+  strata.enabled = v;
+  applyInstances();
+});
+fs.add(params, 'pixelError', 0.25, 16, 0.25).name('pixel error').onChange((v: number) => (strata.pixelError = v));
+fs.add(params, 'budgetOn').name('triangle budget mode').onChange((v: boolean) => (strata.triangleBudget = v ? params.budget : 0));
+fs.add(params, 'budget', 250_000, 30_000_000, 250_000).name('budget (tris)').onChange((v: number) => {
+  if (params.budgetOn) strata.triangleBudget = v;
+});
+fs.add(params, 'hysteresis', 0, 0.6, 0.01).onChange((v: number) => (strata.hysteresis = v));
+fs.add(params, 'freeze').name('freeze cut').onChange((v: boolean) => setFreeze(v));
+fs.add(params, 'frustum').name('frustum culling').onChange((v: boolean) => (strata.frustumCulling = v));
+fs.add(params, 'backface').name('cone backface culling').onChange((v: boolean) => (strata.backfaceCulling = v));
+fs.add(params, 'shadows').name('shadows').onChange((v: boolean) => {
+  strata.shadows = v;
+  sun.castShadow = v;
+});
+fs.add(params, 'shadowCull').name('shadow frustum culling').onChange((v: boolean) => (strata.shadowLight = v ? sun : null));
+fs.add(params, 'shadowScale', 1, 8, 0.25).name('shadow error scale').onChange((v: number) => (strata.shadowErrorScale = v));
+const fv = gui.addFolder('View');
+fv.add(params, 'debug', ['none', 'clusters', 'lod', 'wireframe']).name('debug view').onChange((v: StrataDebugMode) => (strata.debug = v));
+fv.add(params, 'instances', 0, 2, 0.05).name('instance scale').onChange(applyInstances);
+fv.add(params, 'subset').name('A/B subset (fair fps)').onChange(applyInstances);
+fv.add(params, 'camera', Object.keys(presets)).name('camera preset').onChange(setCam);
+fv.add(params, 'prepass').name('core depth prepass').onChange((v: boolean) => (prepassProbe.enabled = v));
+fv.add({ clear: () => void clearStrataCache().then(() => location.reload()) }, 'clear').name('clear build cache + reload');
+
+// freeze: keep the cut, show the frozen frustum so you can fly outside it
+let frozenHelper: CameraHelper | null = null;
+function setFreeze(v: boolean) {
+  strata.freeze = v;
+  if (frozenHelper) {
+    scene.remove(frozenHelper);
+    frozenHelper.dispose();
+    frozenHelper = null;
+  }
+  if (v) {
+    const c = (camera as PerspectiveCamera).clone();
+    c.far = 160;
+    c.updateProjectionMatrix();
+    c.updateMatrixWorld();
+    frozenHelper = new CameraHelper(c);
+    scene.add(frozenHelper);
+  }
+}
+
+// ------------------------------------------------------------------------------------------
+// drag & drop a .glb to virtualize it
+// ------------------------------------------------------------------------------------------
+window.addEventListener('dragover', (e) => e.preventDefault());
+window.addEventListener('drop', async (e) => {
+  e.preventDefault();
+  const file = e.dataTransfer?.files?.[0];
+  if (!file || !/\.(glb|gltf)$/i.test(file.name)) return;
+  overlay.style.opacity = '1';
+  setProgress(file.name, 0, 'loading');
+  const gltf = await new GLTFLoader().parseAsync(await file.arrayBuffer(), '');
+  const root: Object3D = gltf.scene;
+  const box = new Box3().setFromObject(root);
+  const size = box.getSize(new Vector3());
+  const s = 6 / Math.max(size.x, size.y, size.z, 1e-6);
+  const holder = new Group();
+  holder.add(root);
+  root.position.set(-(box.min.x + box.max.x) / 2, -box.min.y, -(box.min.z + box.max.z) / 2);
+  holder.scale.setScalar(s);
+  holder.position.set(controls.target.x, 0, controls.target.z);
+  scene.add(holder);
+  root.traverse((o) => {
+    o.castShadow = true;
+    o.receiveShadow = true;
+  });
+  const { meshes: vm, assets: va } = await strata.virtualize(root, {
+    minTriangles: 2000,
+    onProgress: (p, stage) => setProgress(file.name, p, stage),
+  });
+  const tris = va.reduce((a, x) => a + x.info.weldedTriangles, 0);
+  setProgress(file.name, 1, `${vm.length} meshes · ${fmt(tris)} tris virtualized`);
+});
+
+// ------------------------------------------------------------------------------------------
+// frame loop
+// ------------------------------------------------------------------------------------------
+if (flag('freeze', false)) {
+  // let one cut be selected from the preset camera, then freeze and move away
+  requestAnimationFrame(() =>
+    requestAnimationFrame(() => {
+      params.freeze = true;
+      setFreeze(true);
+      const back = presets[q.get('freezeCam') ?? 'far'];
+      camera.position.set(back[0][0], back[0][1], back[0][2]);
+      controls.target.set(back[1][0], back[1][1], back[1][2]);
+      controls.update();
+    }),
+  );
+}
+
+let fpsAcc = 0;
+let fpsFrames = 0;
+demo.start((dt) => {
+  // keep the sun's shadow frustum centred on what we look at
+  const tgt = controls.target;
+  sun.target.position.set(tgt.x, 0, tgt.z);
+  sun.position.copy(sun.target.position).addScaledVector(sunDir, 300);
+  strata.update(camera, renderer);
+  pipeline.render(scene, camera);
+  fpsAcc += dt;
+  fpsFrames++;
+  if (fpsAcc > 0.25) {
+    const s = strata.stats;
+    demo.stat('source tris', fmt(s.sourceTriangles));
+    demo.stat('drawn tris', fmt(s.drawnTriangles));
+    demo.stat('reduction', s.drawnTriangles > 0 ? `${Math.round(s.sourceTriangles / s.drawnTriangles)}x` : '-');
+    demo.stat('clusters', s.drawnClusters);
+    demo.stat('draw ranges', s.draws);
+    demo.stat('shadow tris', fmt(s.shadowTriangles));
+    demo.stat('instances', s.instances);
+    demo.stat('select ms', Number(s.selectionMs.toFixed(2)));
+    demo.stat('τ px', Number(s.pixelError.toFixed(2)));
+    demo.stat('build', anyCached && totalBuildMs < 1 ? 'cached' : `${(wallMs / 1000).toFixed(1)} s wall`);
+    demo.stat('mode', strata.enabled ? (strata.freeze ? 'frozen' : 'strata') : 'brute force');
+    fpsAcc = 0;
+    fpsFrames = 0;
+  }
+});
+void MathUtils;

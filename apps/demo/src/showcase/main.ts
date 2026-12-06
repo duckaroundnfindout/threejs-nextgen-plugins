@@ -1,44 +1,48 @@
-import { BoxGeometry, Color, DirectionalLight, HemisphereLight, Mesh, MeshStandardMaterial, MeshBasicMaterial, PlaneGeometry, SphereGeometry, type Texture, type WebGLRenderTarget } from 'three';
-import { FullscreenPass, GLSL_COMMON, NextGenPipeline, type Effect, type FrameContext } from '@threejs-nextgen/core';
+import { Color, DirectionalLight, HemisphereLight } from 'three';
+import { NextGenPipeline } from '@threejs-nextgen/core';
+import { Lumina } from '@threejs-nextgen/lumina';
 import { createDemo } from '../shared/demo';
+import { buildWorld } from './scene';
 
-const demo = createDemo({ title: 'Showcase', subtitle: 'Coming together…' });
-const { scene, camera, renderer } = demo;
-scene.background = new Color(0x223344);
-scene.add(new HemisphereLight(0x8899ff, 0x221100, 1));
-const sun = new DirectionalLight(0xffffff, 3); sun.position.set(3, 5, 2); scene.add(sun);
-const floor = new Mesh(new PlaneGeometry(30, 30), new MeshStandardMaterial({ color: 0x555555, roughness: 0.3 })); floor.rotation.x = -Math.PI / 2; scene.add(floor);
-const box = new Mesh(new BoxGeometry(2, 2, 2), new MeshStandardMaterial({ color: 0xcc3322, roughness: 0.6, metalness: 0.2 })); box.position.y = 1; scene.add(box);
-const ball = new Mesh(new SphereGeometry(1, 48, 24), new MeshStandardMaterial({ color: 0x2266dd, roughness: 0.15, metalness: 1 })); ball.position.set(3, 1, 0); scene.add(ball);
-const glow = new Mesh(new SphereGeometry(0.5), new MeshBasicMaterial({ color: 0xffaa33 })); glow.position.set(-3, 0.5, 0); scene.add(glow);
+const q = new URLSearchParams(location.search);
+const flag = (k: string, d = true) => (q.has(k) ? q.get(k) !== '0' : d);
 
-const pipeline = new NextGenPipeline(renderer, { toneMapping: 'agx' });
-// debug effect: view G-buffer channels
-class DebugView implements Effect {
-  name = 'debug'; enabled = true; mode = Number(new URLSearchParams(location.search).get('view') ?? 0);
-  pass = new FullscreenPass({
-    uniforms: { tInput: { value: null }, tDepth: { value: null }, tNormal: { value: null }, tAlbedo: { value: null }, uMode: { value: 0 }, uNear: { value: 0 }, uFar: { value: 0 } },
-    fragmentShader: `${GLSL_COMMON}
-      uniform sampler2D tInput, tDepth, tNormal, tAlbedo; uniform int uMode; uniform float uNear, uFar; out vec4 fragColor;
-      void main() {
-        vec3 c = texture(tInput, vUv).rgb;
-        if (uMode == 1) c = texture(tNormal, vUv).xyz * 0.5 + 0.5;
-        if (uMode == 2) c = vec3(texture(tNormal, vUv).a);
-        if (uMode == 3) c = texture(tAlbedo, vUv).rgb;
-        if (uMode == 4) c = vec3(texture(tAlbedo, vUv).a);
-        if (uMode == 5) c = vec3(linearizeDepth(texture(tDepth, vUv).x, uNear, uFar) / 30.0);
-        fragColor = vec4(c, 1.0);
-      }`,
-  });
-  render(ctx: FrameContext, input: Texture, output: WebGLRenderTarget) {
-    const u = this.pass.uniforms;
-    u.tInput.value = input; u.tDepth.value = ctx.depthTexture; u.tNormal.value = ctx.normalTexture; u.tAlbedo.value = ctx.albedoTexture;
-    u.uMode.value = this.mode; u.uNear.value = ctx.near; u.uFar.value = ctx.far;
-    this.pass.render(ctx.renderer, output);
-  }
-  dispose() { this.pass.dispose(); }
-}
-const dbg = pipeline.addEffect(new DebugView());
-demo.gui.add(dbg, 'mode', { final: 0, normal: 1, roughness: 2, albedo: 3, metalness: 4, depth: 5 });
-demo.gui.add(pipeline, 'enabled').name('pipeline');
-demo.start(() => pipeline.render(scene, camera));
+const demo = createDemo({ title: 'Midnight Meet', subtitle: 'All plugins, one scene.', far: 600 });
+const { scene, camera, renderer, gui } = demo;
+if (q.get('ui') === '0') document.body.classList.add('ng-noui');
+scene.background = new Color(0x020308);
+const hemi = new HemisphereLight(0x1a2440, 0x0a0806, 0.5); scene.add(hemi);
+const moon = new DirectionalLight(0x8fa8ff, 0.35); moon.position.set(-30, 60, 20); scene.add(moon);
+camera.position.set(4.5, 1.9, 22.5); demo.controls.target.set(0, 0.9, 10);
+const cams: Record<string, [number[], number[]]> = {
+  hero: [[4.5, 1.9, 22.5], [0, 0.9, 10]], low: [[3.6, 0.45, 15.2], [0, 0.7, 11]], canopy: [[-9, 2.2, 2.5], [0, 1.2, -8]], wide: [[-22, 9, 30], [0, 1, 4]],
+};
+const cam = cams[q.get('cam') ?? 'hero'] ?? cams.hero;
+camera.position.fromArray(cam[0]); demo.controls.target.fromArray(cam[1]);
+
+const world = await buildWorld(scene);
+Object.assign(window as any, { world, camera, controls: demo.controls, scene });
+
+const pipeline = new NextGenPipeline(renderer, { toneMapping: 'agx', exposure: 1 });
+const lumina = await Lumina.create(pipeline, { quality: (q.get('quality') as any) ?? 'high' });
+lumina.sun = moon;
+lumina.enabled = flag('lumina');
+(window as any).lumina = lumina; (window as any).pipeline = pipeline;
+if (q.get('view')) lumina.debugView = q.get('view') as any;
+
+const state = { practicalLights: !lumina.enabled || flag('practical', true) };
+const applyLights = () => { for (const l of world.practicalLights) l.visible = state.practicalLights; };
+applyLights();
+
+const fL = gui.addFolder('Lumina');
+fL.add(lumina, 'enabled').name('enabled (A/B)');
+fL.add(lumina, 'quality', ['low', 'medium', 'high', 'ultra']);
+fL.add(lumina, 'debugView', ['none', 'ao', 'gi', 'reflections', 'shadows', 'df', 'radiance']);
+fL.add(lumina.gi, 'enabled').name('GI'); fL.add(lumina.reflections, 'enabled').name('reflections'); fL.add(lumina.ao, 'enabled').name('AO');
+gui.add(state, 'practicalLights').onChange(applyLights);
+gui.add(pipeline, 'exposure', 0.2, 4);
+
+demo.start(() => {
+  pipeline.render(scene, camera);
+  const g = (lumina as any).stats?.gpu; if (g?.lumina !== undefined) demo.stat('lumina ms', Number(g.lumina.toFixed?.(2) ?? g.lumina));
+});

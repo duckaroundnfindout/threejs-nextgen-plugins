@@ -11,3 +11,4 @@ canvas { display: block; width: 100vw; height: 100vh; }
   padding: 6px 10px; border-radius: 8px; border: 1px solid #fff1; z-index: 5; }
 .ng-hud b { color: var(--ng-accent); font-weight: 500; margin-right: 4px; }
 .lil-gui { --background-color: #0b0d14e6; --title-background-color: #141826; --focus-color: #2a3350; --number-color: var(--ng-accent); --string-color: var(--ng-accent); }
+.ng-noui .ng-header, .ng-noui .ng-hud, .ng-noui .lil-gui { display: none !important; }

@@ -1,0 +1,338 @@
+# @threejs-nextgen/lumina
+
+Real-time global illumination for three.js `WebGLRenderer` (WebGL2, r187) on top of
+`@threejs-nextgen/core`'s `NextGenPipeline`: one-bounce-plus GI, AO, soft sun shadows,
+contact shadows and glossy reflections. It needs no compute shaders and no baking.
+
+Lumina is a **hybrid** of two representations:
+
+- **Screen space.** Visibility-bitmask horizon GI/AO, screen-space reflections and contact shadows.
+  These give sharp, accurate detail for anything that is on screen.
+- **World space.** A camera-centred clipmap of **distance-field + surface-material cascades**,
+  voxelised in a Web Worker by a small Rust/WASM module (the "compute" stage). A **radiance
+  volume** is lit incrementally on the GPU. It answers the rays that screen space cannot:
+  off-screen and occluded geometry, sun visibility (soft DF shadows) and multi-bounce light.
+
+The overall shape (screen traces first, then distance-field traces into a radiance cache,
+then sky) was inspired by Unreal Engine 5's Lumen. The implementation is an original,
+much smaller design that fits within the limits of WebGL2. See "Prior art" below.
+
+```
+ ┌──────────── worker (WASM) ────────────┐        ┌──────────────── GPU, per frame ───────────────────┐
+ │ static triangles → uniform grid        │ slabs  │ prepare():                                         │
+ │ build_region(): exact truncated UDF,   │──────► │   radiance volume update (N/interval Z-layers)     │
+ │ albedo/emissive code, emissive group   │        │   sun shadow mask (DF soft + contact)  ──► materials│
+ └────────────────────────────────────────┘        │ render():                                          │
+                                                   │   half-res G-buffer → SSILVB GI/AO (+world rays)   │
+                                                   │   temporal + 2× à-trous → upsample → diffuse comp. │
+                                                   │   SSR + DF cone fallback → temporal → final comp.  │
+                                                   └────────────────────────────────────────────────────┘
+```
+
+## Quick start
+
+```ts
+import { NextGenPipeline } from '@threejs-nextgen/core';
+import { Lumina } from '@threejs-nextgen/lumina';
+
+const pipeline = new NextGenPipeline(renderer, scene, camera);
+const lumina = await Lumina.create(pipeline, { quality: 'high' }); // adds itself as an Effect
+lumina.sun = sunLight;                     // DirectionalLight (or three's SunLight)
+lumina.setScene(scene);                    // optional: defaults to the first scene rendered
+
+lumina.gi.intensity = 1.2;
+lumina.reflections.enabled = true;
+lumina.debugView = 'gi';                   // 'none' | 'ao' | 'gi' | 'reflections' | 'shadows' | 'df' | 'radiance' | 'reflectionRaw'
+
+// static geometry changed (moved a wall, added a prop):
+lumina.invalidate(wallMesh);               // re-voxelises only the union of old/new bounds
+lumina.invalidate();                       // everything (in place: cascades stay valid while rebuilding)
+
+// moving objects: mark them before setScene/invalidate (or call setDynamic)
+orb.userData.luminaDynamic = true;         // becomes an analytic sphere/box proxy (max 16)
+```
+
+`Lumina.create` waits for the worker and WASM module to load. If either fails (CSP, no
+workers), Lumina logs a warning and runs **screen-space only**: GI misses fall back to ambient
+light, reflection misses fall back to the sky, and DF shadows are disabled, so the sun's
+shadow map is used.
+
+Run the demo with `pnpm dev`, then open `/lumina.html`.
+
+## Scene setup
+
+Lumina reads the scene as you would normally author it for three.js. It adds a few
+`userData` flags.
+
+| What | How |
+| --- | --- |
+| **Sun** | `lumina.sun = directionalLight` (also accepts `SunLight`). If `sun` is null, Lumina uses `ctx.shared` `sunDirection`/`sunColor` (from Atmos, for example). There is no automatic search of the scene for a sun. While soft shadows are on, Lumina sets `sun.castShadow = false` and darkens the sun's direct term with its own shadow mask. Disabling Lumina or `softShadows` restores the shadow map. |
+| **Other lights** | Point, spot and area lights are shaded by three as usual, with three's own shadows. They are *not* injected into the radiance volume, so they do not bounce. Make them emissive meshes if they need to bounce (see the next row). |
+| **Emissive surfaces** | Any `emissive × emissiveIntensity` (with `emissiveMap` averaged) is a free area light in the volume and in screen-space GI. Thin emitters (neon tubes, LED strips) are thickness-compensated in the voxeliser so they do not glow as fat blobs. Override with `userData.luminaEmissive` (Color) or `userData.luminaThickness` (m). |
+| **Animated emission** | Put emitters in a group with `userData.luminaEmissiveGroup = 1..15`, then drive `lumina.emissiveGroups[g]` (a multiplier) in sync with your material's `emissiveIntensity`. Nothing is re-voxelised. |
+| **Ambient / Hemisphere lights** | Keep them. While GI or AO is enabled, Lumina suppresses three's ambient, hemisphere, light-probe and `envMap` *diffuse* irradiance on opaque lit materials and replaces it with GI. Their summed colour (÷π) becomes the fallback radiance for rays that miss when there is no sky or volume. With Lumina off, they look exactly as before, which makes them a fair A/B baseline. |
+| **Environment maps** | While reflections are on, opaque materials' `envMap` *specular* is replaced by Lumina's traced reflections, with GGX pre-integration done in the composite. Transparent materials keep their env map. |
+| **Sky** | `lumina.sky.auto = true` follows `ctx.shared` `skyColor` (Atmos sets it). Otherwise set `sky.zenith/horizon/ground` as **mean radiance**, the same units as a `MeshBasicMaterial` colour. Rays that leave the volume see the sky. |
+| **Exclusions** | `userData.luminaIgnore = true` (also inherited by children) removes an object from the voxeliser, for example glass, foliage cards and helpers. `MeshBasicMaterial`, `ShaderMaterial` and `RawShaderMaterial` are never patched. |
+| **Proxies** | `userData.luminaProxyGeometry = someLowPolyGeometry` voxelises that geometry in place of the render mesh. Use it for virtualised geometry (Strata) or heavy CAD. `SkinnedMesh` is always skipped. To make a character occlude, parent a simple box/sphere `Mesh` to it with `colorWrite = false, depthWrite = false` and `userData.luminaDynamic = true`. `InstancedMesh` is voxelised per instance with its instance matrices. For huge crowds (Horde), use one proxy or `luminaIgnore`. |
+| **Dynamic objects** | `userData.luminaDynamic = true` turns the object into an analytic proxy: a sphere for `SphereGeometry`/`IcosahedronGeometry`, otherwise its oriented bounding box. Proxies cast soft shadows and occlude GI rays, but they are not re-voxelised and do not emit into the volume. At most 16 proxies are used, nearest first. |
+| **Albedo override** | `userData.luminaAlbedo = Color` sets the albedo used in the volume. By default it is `color × average(map)`, computed once on an 8×8 canvas. |
+
+**Unit convention:** Lumina works in mean radiance L̄ = E/π. three's `AmbientLight` colour is
+an irradiance, so Lumina divides it by π internally. Emissive values are used as-is.
+
+**Walls must be thicker than about one finest-cascade voxel** (0.15 m on high/ultra and 0.3 m
+on low/medium by default). Thinner walls leak light through them in the volume. Screen-space
+GI still handles visible contact. Single-sided planes are treated as solid behind their
+front face, unless `material.side === DoubleSide`.
+
+## Quality tiers
+
+| tier | cascades × res | finest voxel | volume rays / update | GI slices × steps | DF shadow steps | contact | SSR steps | SSR res |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `low` | 2 × 64³ | 0.30 m | 2 / every 16 frames | 1 × 6 | 24 | 8 | 16 | half |
+| `medium` | 3 × 64³ | 0.30 m | 3 / 8 | 2 × 8 | 32 | 12 | 24 | half |
+| `high` | 3 × 128³ | 0.15 m | 6 / 8 | 2 × 10 | 48 | 16 | 40 | full |
+| `ultra` | 4 × 128³ | 0.15 m | 8 / 8 | 3 × 14 | 64 | 24 | 64 | full |
+
+Each cascade doubles the voxel size. The ranges are about 19 m / 38 m / 77 m (/ 154 m) on
+high/ultra. `lumina.quality = 'medium'` switches tiers at runtime and rebuilds the volume.
+`voxelSize` can be passed to `create()`.
+
+## Knobs
+
+```ts
+lumina.enabled                         // master switch; restores materials and the sun shadow map
+lumina.quality                         // 'low' | 'medium' | 'high' | 'ultra'
+lumina.gi             = { enabled, intensity = 1, radius = 2.5 /*m, screen-space search*/, thickness = 0.6 /*m, bitmask slab*/, aoOnGI = 0 }
+lumina.ao             = { enabled, intensity = 1 }
+lumina.reflections    = { enabled, intensity = 1, maxRoughness = 1, maxDistance = 40 }
+lumina.softShadows    = { enabled, softness = 1.2 /*deg, sun angular radius*/, normalBias = 1, startBias = 1.5 /*voxels*/ }
+lumina.contactShadows = { enabled, length = 0.35 /*m*/ }
+lumina.radianceVolume = { enabled, bounce = 1 /*0 = single bounce*/, emissive = 1 }
+lumina.sky            = { auto, zenith, horizon, ground, intensity }
+lumina.emissiveGroups // Float32Array(16)
+lumina.debugView      // see Quick start
+lumina.stats          // { gpu: {volume, shadows, gbuffer, ssgi, gi-temporal, composite, reflections, final} ms, volumeReady, cascadesValid, workerMs, uploadMs, queuedJobs, triangles, proxies }
+```
+
+`stats.gpu` is filled when `EXT_disjoint_timer_query_webgl2` is available. Values are smoothed
+and arrive a few frames late.
+
+## How it works
+
+### 1. Voxeliser (Rust → WASM, in a worker): `crate/src/lib.rs`, `voxelizer.worker.ts`
+
+- On `setScene`, `scene-extract.ts` flattens static meshes to world-space triangles plus an
+  8-float material record per triangle: albedo, emissive, a flags word (double-sided,
+  emissive group) and emitter thickness. It honours instancing, geometry groups/multi-material,
+  mirrored transforms and the `userData` flags above.
+- The worker bins triangles into a uniform grid. `build_region(voxel, origin, size)` then
+  produces an **exact unsigned distance truncated at 4 voxels** (R8) for each voxel in the box.
+  For each candidate triangle it uses a plane-slab inner loop along the triangle's dominant
+  axis and an exact closest-point test (Ericson). The same pass writes a surface **code byte**:
+  0 = empty/inside, 1 = albedo-only, 2–255 = log₂-encoded emissive scale over [2⁻⁶, 2⁸].
+  It also writes RGB albedo or emissive, and the emissive group. A voxel counts as "inside"
+  when the nearest triangle's normal faces away from it (unless the triangle is double-sided).
+  Inside voxels are given no surface, which keeps light from leaking out of solid walls.
+- Cost on this machine: about 5–8 ms of worker time per 8-voxel slab job and about 200 ms
+  for a full 128³ cascade (41 k triangles). The main thread only copies the result into
+  textures (`texSubImage3D`), with a 400 k-voxel upload budget per frame.
+
+### 2. Clipmap cascades: `volume.ts`
+
+- 2–4 nested cascades of N³ voxels, each a 3D texture with `REPEAT` wrapping. Wrapping gives
+  **toroidal addressing**: when the camera moves, the clipmap origin snaps to 8-voxel bricks,
+  and only the newly exposed slabs are voxelised and uploaded. Nothing is shifted on the GPU.
+- Per cascade: DF (R8, linear), surface (RGBA8, nearest), emissive group (R8), radiance
+  (RGBA16F, linear, premultiplied weight) and indirect (RGBA16F, the filtered bounce term).
+- Lookups pick the finest cascade that contains the point, with a 2-voxel margin. The DF
+  sampler is a **hierarchical sphere tracer** (`lStepDist`): when the fine DF is saturated at
+  its truncation distance, the step comes from a coarser cascade. Long empty rays therefore
+  take few steps instead of crawling at 4 voxels per step.
+
+### 3. Radiance volume: `radianceUpdateFrag`
+
+Each frame, `N / interval` Z-layers of each cascade are relit, coarse to fine. The results
+are written into a 2D MRT atlas and copied into the 3D textures with `copyTexSubImage3D`.
+For each voxel near a surface:
+
+- **direct**: emissive (scaled by `emissiveGroups`), plus `albedo × sun × DF soft shadow`
+- **indirect**: *k* stratified cosine-weighted cone rays (tan 0.15) traced through the DF.
+  Each ray samples the radiance volume at its hit point; misses see the sky. Because the
+  volume samples itself, the **bounce is infinite** over time. A soft firefly clamp stops rare
+  hits on tiny bright emitters from speckling the volume.
+- **denoise**: a tangent-plane spatial filter (2 rings, rejected across the surface) feeds a
+  temporal blend (α = 0.2 once converged, 1.0 for the first sweeps of a new region). Voxels
+  farther from the surface get lower weight, so trilinear lookups stay unbiased near walls.
+
+A cascade is reported valid only after a full sweep. Until then, its traces fall through to
+the next cascade or the sky, so newly loaded regions fade in without black flashes.
+
+### 4. Sun shadows: `shadowMaskFrag`, `material-patch.ts`
+
+A full-res R8 **screen-space shadow mask** is built in `prepare()`:
+
+- **DF soft shadow**: a sphere trace toward the sun that tracks the minimum
+  `h / (t·tanθ)` ratio (penumbra estimate after Quílez / Aaltonen), using the hierarchical
+  step and dynamic proxies. A grazing-angle fade removes voxel stair-steps at terminators.
+- **Contact shadows**: a short screen-space depth march (`contactShadows.length`) for detail
+  finer than a voxel.
+
+`patchMaterialForLumina` chains `onBeforeCompile` and extends `customProgramCacheKey`. It does
+not clobber either. It multiplies the sun's direct irradiance by the mask: it finds the sun
+among directional *and* `SunLight` lights by direction and applies the mask only to that one.
+On opaque materials it also scales indirect diffuse and specular by `luminaAmbient` and
+`luminaSpec`, so Lumina's terms replace three's instead of adding to them. When soft shadows
+are off (or Lumina is disabled), the uniforms make the patch an identity and three's shadow
+map comes back.
+
+### 5. GI + AO: `ssgiFrag` (SSILVB-style)
+
+This runs at half resolution on a packed linear-depth + view-normal buffer.
+
+- For each pixel, `slices` directions are marched over `steps` taps. Each tap's front/back
+  horizon interval (the thickness is `gi.thickness`) sets bits in a **32-sector visibility
+  bitmask** (Therrien et al.). Sectors are distributed by a sin-CDF mapping, so each bit is an
+  equal-*cosine-weight* sector. Newly lit bits gather the previous frame's lit colour
+  (reprojected, mip-filtered), weighted by the sender's normal.
+- **Misses**: for each slice, one stochastic world-space ray goes into a random *free* sector
+  and is traced through the DF into the radiance volume (cone tan 0.1, which switches to a
+  coarser cascade when the cone footprint exceeds 2 voxels), or the sky when it leaves the
+  volume. Disocclusions and off-screen bounce lighting come from this ray.
+- **Denoise**: temporal accumulation with 4-tap depth/normal-validated history,
+  mean ± 2.5σ neighbourhood clamp and per-pixel age (up to 24). Then two à-trous 5×5 passes
+  (the step doubles for young pixels), and a depth/normal-aware upsample to full resolution.
+- AO is the unoccluded-sector fraction and multiplies GI. It does not darken direct light.
+
+### 6. Reflections: `reflectionFrag`, `REFL_TEMPORAL_FRAG`
+
+- A deterministic mirror ray per pixel. The screen-space march is clipped to the viewport and
+  uses a nonlinear step distribution, an adaptive thickness, 6 binary refinement steps and a
+  **strict re-test**. Rays that pass *behind* objects keep marching instead of smearing.
+  Back-facing hits are rejected and hits fade at the screen edges.
+- Hits sample the previous lit frame at a mip chosen by the GGX cone footprint.
+- Misses trace a cone through the DF/radiance volume, then fall back to the sky.
+- Above roughness ≈ 0.35, the result is blended toward the denoised diffuse GI, which is a
+  stable stand-in for the prefiltered rough lobe. Above `min(maxRoughness, 0.7)`, no rays are
+  traced.
+- The temporal resolve reprojects the *virtual* reflected point (the hit distance is stored in
+  alpha). It blends toward surface reprojection as roughness rises, uses a 3×3 clamp and
+  α = 0.25.
+- Wet surfaces need no special casing. Lower roughness (for example via `roughnessMap`, or
+  Atmos' wetness) makes them reflect more.
+
+### 7. Composite: `DIFFUSE_COMPOSITE_FRAG`, `FINAL_COMPOSITE_FRAG`
+
+`out = lit + albedo·(1−metal)·GI·π·gi.intensity` (the GI term is AO'd), then
+`+ (F0·A + B)·specOcc·reflection·reflections.intensity`. Here A and B come from Karis'
+analytic environment-BRDF fit and `specOcc` is derived from AO. Metals get no diffuse GI.
+
+## Performance
+
+Measured on an **RTX 4090** (Chromium headless, ANGLE→GL, vsync off) with the demo scene
+(34 k static triangles voxelised, 74–78 k triangles drawn, 3 dynamic proxies) and the default
+camera. `gpu.lumina` is the sum of Lumina's own GPU passes from timer queries. It excludes
+the main scene pass, which gets *cheaper* with Lumina because the sun's shadow map is no
+longer rendered.
+
+| tier | 1280×720 Lumina GPU | fps | 1920×1080 Lumina GPU | fps |
+| --- | --- | --- | --- | --- |
+| off (plain three, shadow map) | — | 5858 | — | 3962 |
+| low | 0.46 ms | 2278 | 0.71 ms | 420–730 |
+| medium | 0.75 ms | 1258 | 1.09 ms | 856 |
+| high | 1.36 ms | 784 | 1.90 ms | 470–720 |
+| ultra | 2.27 ms | 780 | 3.17 ms | 609 |
+
+The fps figures are noisy (±40 %). Other GPU work was running on the same machine at the
+same time, and headless frame pacing is unreliable. The GPU-ms column is the reliable one.
+Every tier stays far above 120 fps at 1080p.
+
+Breakdown at 1080p, high: volume update 0.69 · shadow mask 0.24 · half-res G-buffer 0.01 ·
+SSILVB 0.57 · GI temporal+spatial 0.08 · diffuse composite 0.07 · reflections + temporal 0.22 ·
+final 0.03 ms.
+
+Worker time is about 5–8 ms per slab job, off the main thread. Uploads are budgeted to
+≤ 400 k voxels per frame, which in practice is < 0.5 ms of main-thread time while scrolling
+and 0 ms when the camera is still.
+
+The low tier is meant for iGPUs: 2 × 64³ cascades, half-res SSR, 1 GI slice and a sweep every
+16 frames. Its GPU cost is about a third of high. This was not measured on an actual iGPU.
+
+Hot paths allocate nothing. Matrices, uniforms and proxy arrays are preallocated. Changing
+the scene (`setScene`/`invalidate`) allocates and transfers triangle buffers to the worker.
+
+## Known limitations and artifacts
+
+- **Thin geometry**: walls thinner than about 1 voxel leak volume light through them.
+  Objects smaller than a voxel are missing from the volume, so they get no off-screen bounce
+  and no DF shadow; contact shadows partly cover the latter.
+- **Only the sun and emissive surfaces inject light** into the volume. Point and spot lights
+  light what they hit directly, but they do not bounce.
+- **Dynamic objects** are analytic box/sphere proxies. They shadow and occlude, but they do
+  not bounce colour or emit in the volume. Screen-space GI still picks up their colour while
+  they are visible. Skinned meshes are skipped, and morph targets are ignored (the base pose is voxelised).
+- **Transparent materials** are not lit by Lumina: they keep three's ambient and env, and they
+  are not in the G-buffer. Meshes with `transparent && opacity < 0.5` are also left out of the volume.
+- **Off-screen reflections** come from the radiance volume, so they are blurry and voxel-coarse
+  (0.15–0.3 m). On mirror-like floors seen from steep angles (demo `cam=3`), stretched,
+  low-detail reflections of columns can appear where SSR has no data.
+- **Volume radiance noise**: thin, bright emitters can still produce faint mottling on
+  surfaces lit mostly by those emitters (night scene columns). It is temporally stable, not
+  boiling.
+- A faint dashed dark line can appear along very thin, depth-discontinuous silhouette edges.
+  It comes from the half-res GI upsample.
+- `pipeline.enabled = false`, or removing the effect without `lumina.enabled = false`, leaves
+  the patched material uniforms at their last values. Toggle `lumina.enabled` instead.
+- Lightmaps (`lightMap`) are treated as indirect diffuse and suppressed while GI is on.
+- In fallback mode (no worker/WASM), there is no volume, no DF shadows and no off-screen GI.
+
+## Files
+
+| file | role |
+| --- | --- |
+| `src/lumina.ts` | Effect, tiers, knobs, pass orchestration, material/light management |
+| `src/volume.ts` | clipmap cascades, worker jobs, uploads, radiance scheduling |
+| `src/glsl.ts` | all shaders (world tracing chunk, radiance update, shadow mask, SSILVB, denoisers, SSR, composites, debug) |
+| `src/material-patch.ts` | chained `onBeforeCompile` patch (sun mask, ambient/spec replacement) |
+| `src/scene-extract.ts` | scene → triangles/materials, dynamic proxies |
+| `src/voxelizer.worker.ts`, `crate/` | WASM voxeliser (`node scripts/build-wasm.mjs lumina`) |
+| `src/profiler.ts` | per-pass GPU timer queries |
+
+## Prior art and credits
+
+Lumina takes the following ideas from existing work:
+
+- **Lumen** (Daniel Wright et al., *Lumen: Real-time Global Illumination in Unreal Engine 5*,
+  SIGGRAPH 2022 Advances): the overall hybrid of screen traces, then distance-field traces
+  into a surface/radiance cache, then sky. Lumina uses a voxel radiance volume in place of
+  Lumen's surface cache cards and has no hardware RT or compute.
+- **Distance-field soft shadows**: D. Wright, *Dynamic Occlusion with Signed Distance Fields*
+  (SIGGRAPH 2015 Advances, UE4). Penumbra estimator after Í. Quílez (2010) and the improved
+  variant from S. Aaltonen (*Claybook*, GDC 2018). Sphere tracing: J. Hart (1996).
+- **SSILVB**: O. Therrien, Y. Levesque, G. Gilet, *Screen Space Indirect Lighting with
+  Visibility Bitmask* (2023). It builds on **GTAO**: J. Jimenez et al., *Practical Real-Time
+  Strategies for Accurate Indirect Occlusion* (2016).
+- **Clipmaps / toroidal update**: C. Tanner et al., *The Clipmap* (1998). Cascaded voxel cone
+  tracing: C. Crassin et al., *Interactive Indirect Illumination Using Voxel Cone Tracing*
+  (2011), and the many cascaded-volume variants that followed (e.g. DDGI's probe relighting
+  cadence: Majercik et al. 2019).
+- **SSR**: M. McGuire & M. Mara, *Efficient GPU Screen-Space Ray Tracing* (JCGT 2014).
+- **Denoising**: H. Dammertz et al., *Edge-Avoiding À-Trous Wavelet Transform* (2010). Temporal
+  clamping after B. Karis (*High Quality Temporal Supersampling*, 2014) and M. Salvi
+  (variance clipping, 2016). Interleaved gradient noise: J. Jimenez (2014).
+- **Environment BRDF approximation**: B. Karis, *Physically Based Shading on Mobile* (2014).
+- **Closest point on triangle**: C. Ericson, *Real-Time Collision Detection* (2005).
+
+Specific to Lumina, as far as I know (small engineering choices, not research claims):
+
+- A single R8 truncated UDF plus an RGBA8 code-byte surface encoding, produced by a WASM worker
+  and streamed with toroidal slab jobs.
+- Hierarchical cross-cascade sphere stepping.
+- Thin-emitter energy compensation at voxelisation time.
+- Runtime emissive groups.
+- One world ray per SSILVB slice, aimed into a random free sector, as the miss path.
+- A sun-mask material patch that finds the sun among both `DirectionalLight` and r187
+  `SunLight`.
+
+No third-party code or assets are included.
