@@ -1,0 +1,150 @@
+# threejs-nextgen-plugins
+
+> Rendering plugins for three.js `WebGLRenderer` (WebGL2, three r187): virtualized geometry (Strata), real-time GI / shadows / reflections / many lights (Lumina), sky + weather + wet surfaces (Atmos), crowds (Horde), TAA + temporal upscaling + camera effects (Lens), procedural weathered materials + decals (Patina). TypeScript, with Rust/WASM for CPU-heavy work. MIT.
+
+This file is written for AI coding agents. It gives the facts needed to install and wire the plugins correctly. Each package README has the full API, algorithms, numbers and limitations.
+
+- Repository: https://github.com/duckaroundnfindout/threejs-nextgen-plugins
+- Live demos: https://duckaroundnfindout.github.io/threejs-nextgen-plugins/
+- Reference integration using every plugin: `apps/demo/src/showcase/main.ts`
+
+## Facts to get right
+
+- Not published to npm. Packages are consumed as workspace packages (see Install).
+- Package entry points are TypeScript source (`exports: "./src/index.ts"`), so the consuming app needs a bundler that compiles TS and supports `new URL('…wasm', import.meta.url)` and ES module workers. Vite 5+ works with `worker: { format: 'es' }`.
+- Requires WebGL2 `WebGLRenderer` and `three >= 0.180` (developed on 0.187). No WebGPU path.
+- Render with `pipeline.render(scene, camera)`, never `renderer.render(scene, camera)`.
+- `.wasm` files are committed in `packages/<name>/wasm/`; Rust is only needed to rebuild them.
+- Every `create()` that loads WASM is async: `await` it.
+- Order: create Lumina before Atmos. Lens positions itself. Patina and Strata have no ordering needs.
+- Turn a plugin off with its own `enabled` flag (e.g. `lumina.enabled = false`), not by removing it.
+
+## Install
+
+```sh
+git clone https://github.com/duckaroundnfindout/threejs-nextgen-plugins
+cd threejs-nextgen-plugins && pnpm install && pnpm dev      # runs the demos
+```
+
+To use the plugins in another project, make that project part of a pnpm workspace that includes `packages/*` from this repo (clone or git submodule), then depend on them:
+
+```jsonc
+// pnpm-workspace.yaml:  packages: ['vendor/threejs-nextgen-plugins/packages/*', '.']
+// package.json dependencies:
+"@threejs-nextgen/core": "workspace:*",
+"@threejs-nextgen/lumina": "workspace:*"   // plus atmos, strata, horde, lens, patina as needed
+```
+
+## Packages
+
+| package | import | one-line purpose | docs |
+|---|---|---|---|
+| core | `@threejs-nextgen/core` | `NextGenPipeline`: HDR scene pass + thin G-buffer + effect chain + tone mapping | `packages/core/src/index.ts` |
+| strata | `@threejs-nextgen/strata` | Nanite-style cluster-DAG level of detail for dense static meshes | `packages/strata/README.md` |
+| lumina | `@threejs-nextgen/lumina` | GI, AO, soft shadows, reflections, hundreds of shadowed local lights | `packages/lumina/README.md` |
+| atmos | `@threejs-nextgen/atmos` | Sky, volumetric clouds, fog, rain, wet surfaces and puddles, time of day, bloom | `packages/atmos/README.md` |
+| horde | `@threejs-nextgen/horde` | Tens of thousands of animated, steered characters | `packages/horde/README.md` |
+| lens | `@threejs-nextgen/lens` | TAA, temporal upscaling, depth of field, motion blur, grading | `packages/lens/README.md` |
+| patina | `@threejs-nextgen/patina` | Procedural PBR surfaces without UVs or textures, decals, car paint | `packages/patina/README.md` |
+
+## Full setup (copy and trim)
+
+```ts
+import { WebGLRenderer, Scene, PerspectiveCamera, Mesh, PlaneGeometry } from 'three';
+import { NextGenPipeline } from '@threejs-nextgen/core';
+import { Lumina } from '@threejs-nextgen/lumina';
+import { Atmos } from '@threejs-nextgen/atmos';
+import { Lens } from '@threejs-nextgen/lens';
+import { Patina } from '@threejs-nextgen/patina';
+import { Strata } from '@threejs-nextgen/strata';
+import { Horde } from '@threejs-nextgen/horde';
+
+const renderer = new WebGLRenderer({ antialias: false });
+const pipeline = new NextGenPipeline(renderer, { toneMapping: 'agx' });
+
+// 1. Lighting first, then atmosphere.
+const lumina = await Lumina.create(pipeline, { quality: 'high' });      // low | medium | high | ultra
+const atmos = await Atmos.create(pipeline, scene, { quality: 'high', preset: 'rainyNight' });
+lumina.sun = atmos.sunLight;                                             // DirectionalLight driven by Atmos
+lumina.setScene(scene);
+
+// 2. Reconstruction and camera.
+const lens = Lens.install(pipeline, { quality: 'quality' });             // native | ultraQuality | quality | balanced | performance
+
+// 3. Surfaces.
+const patina = pipeline.addEffect(new Patina());
+const ground = new Mesh(new PlaneGeometry(200, 200), patina.surface('asphalt', { projection: 'top', wear: 0.7 }));
+ground.rotation.x = -Math.PI / 2; scene.add(ground);
+patina.decals.add({ type: 'line', position: [0, 0, 0], size: [20, 0.15] });
+
+// 4. Geometry and crowds.
+const strata = await Strata.create();
+await strata.virtualize(gltf.scene);                                     // dense static meshes replaced in place
+const horde = await Horde.create({ renderer });
+
+renderer.setAnimationLoop(() => {
+  const dt = clock.getDelta();
+  horde.update(dt, camera);
+  strata.update(camera, renderer);                                       // before rendering
+  pipeline.render(scene, camera);
+});
+```
+
+## Per-plugin essentials
+
+### Strata
+- `strata.build(geometry)` → asset; `new StrataMesh(asset, material, instanceCount)`; `mesh.setMatrixAt(i, m)`.
+- `strata.virtualize(root, { minTriangles })` converts a loaded glTF in place. Skips skinned, morphed, instanced and multi-material meshes.
+- Call `strata.update(camera, renderer)` every frame before rendering. Knobs: `pixelError`, `triangleBudget`, `enabled`.
+- Raycasting a `StrataMesh` is a no-op; raycast `asset.createReferenceMesh()` or a proxy.
+
+### Lumina
+- Settings groups: `lumina.gi`, `lumina.ao`, `lumina.reflections`, `lumina.softShadows`, `lumina.contactShadows`, `lumina.lights`.
+- three `PointLight` / `SpotLight` / `RectAreaLight` in the scene are adopted automatically and removed from three's forward pass. Give them a size with `light.userData.luminaRadius = 0.15`. Opt out with `light.userData.luminaLight = false`.
+- Or add lights directly: `lumina.lights.add({ type: 'spot', position, direction, angle, intensity, radius, range, parent })`. Up to 256 per frame.
+- Emissive materials light the scene; no extra setup.
+- Per-object flags in `userData`: `luminaIgnore` (exclude from the voxel scene), `luminaDynamic` (moves every frame), `luminaProxyGeometry` (cheaper stand-in).
+- Debug: `lumina.debugView = 'gi' | 'ao' | 'reflections' | 'shadows' | 'lights' | 'none'`.
+
+### Atmos
+- `atmos.applyPreset(name, seconds)`: `clearNoon goldenHour dusk clearNight overcast rainyNight storm`.
+- `atmos.timeOfDay` (hours), `atmos.weather.{rain, wetness, puddles}` (0..1), `atmos.clouds.coverage`, `atmos.fog.density`.
+- Toggles in `atmos.features.*`. Opt a material out of wetness with `material.userData.atmosNoWet = true`.
+- Sets `scene.environment` from a scene probe; pass `environment: false` to keep your own.
+- Drives `pipeline.exposure` automatically; bias with `atmos.exposureBias` (EV).
+
+### Horde
+- `const arch = await horde.createArchetype(gltf, { height: 1.7, lods: 4, actions: [{ clip: 'Wave' }] })`
+- `const crowd = horde.createCrowd([arch], { capacity: 5000, bounds: { minX, minZ, maxX, maxZ } }); scene.add(crowd.object3d)`
+- `crowd.addObstacle({ type: 'box', x, z, halfX, halfZ, angle })`, then `crowd.rebuildNavigation()`.
+- `crowd.spawn({ position: { x, y: 0, z }, heading, tint, scale, behavior: 'wander' | 'poi' })`, `crowd.setGoal(id, …)`, `crowd.despawn(id)`.
+- Call `horde.update(dt, camera)` every frame.
+
+### Lens
+- `lens.dof.enabled`, `lens.motionBlur.enabled`, `lens.film.vignette`, `lens.grading.lut = createLookLut('tealOrange')`.
+- Call `lens.reset()` on camera cuts. `lens.setTargetFps(120)` enables dynamic resolution.
+- Crowds and skinned meshes only get camera motion vectors and can smear.
+
+### Patina
+- `patina.surface(kind, { wear, color, scale, projection: 'triplanar' | 'top' })` returns a `MeshStandardMaterial`. Kinds: `asphalt concrete kerb pavers brick plaster paintedMetal corrugated rust planks tiles gravel grass`.
+- `patina.upgrade(root, { CarPaint: { kind: 'carPaint', color: '#8a1420' }, CarRubber: 'rubber', CarChrome: 'chrome' })` upgrades materials by name. Hero kinds: `carPaint glass rubber chrome brushed trim neon`.
+- `patina.decals.add({ type, position: [x, y, z], size, rotation, color })`. Types include `line arrow crack oil manhole drain puddle graffiti poster`.
+- `await patina.bakeWeathering(staticRoot, { voxel: 0.15 })` adds geometry-aware dirt and streaks.
+- Reads rain and wetness from Atmos automatically; standalone, set `patina.wetness`.
+
+## Common mistakes
+
+- Calling `renderer.render` instead of `pipeline.render`: effects do nothing.
+- Creating Atmos before Lumina: fog and rain get lit and reflected incorrectly. Fix the order or reorder `pipeline.effects`.
+- Leaving `antialias: true` on the renderer: wasted cost, since Lens does the anti-aliasing.
+- Custom `ShaderMaterial`s do not write the G-buffer, so Lumina sees them as unknown surfaces. Prefer patched built-in materials (`onBeforeCompile`), which keep working.
+- Forgetting `strata.update` or `horde.update` in the frame loop: geometry or crowds freeze.
+- Expecting bounce light from objects flagged `luminaIgnore`.
+
+## Repository layout
+
+- `packages/<name>/src` TypeScript, `packages/<name>/crate` Rust, `packages/<name>/wasm` built module.
+- `apps/demo` Vite multi-page demo site (`showcase`, `strata`, `lumina`, `atmos`, `horde`, `lens`, `patina`).
+- `scripts/shot.mjs` headless screenshot + stats tool; `scripts/build-wasm.mjs` rebuilds WASM.
+- `CONTRIBUTING-AGENTS.md` conventions for agents changing this repository.
+- Commands: `pnpm dev`, `pnpm typecheck`, `pnpm build:wasm`, `pnpm --filter demo build`.

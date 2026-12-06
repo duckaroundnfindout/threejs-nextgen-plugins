@@ -4,6 +4,8 @@ Rendering plugins for three.js that bring virtualized geometry, real-time global
 weather and large crowds to the browser. They run on plain `WebGLRenderer` (WebGL2, three r187),
 are written in TypeScript, and do their heavy CPU work in Rust compiled to WebAssembly (SIMD).
 
+**[Live demos](https://duckaroundnfindout.github.io/threejs-nextgen-plugins/)** · **[llms.txt](llms.txt)** (setup facts and API summary for AI coding agents)
+
 ![Midnight Meet](docs/media/showcase.png)
 
 | plugin | what it does | measured (RTX 4090, 1080p unless noted) |
@@ -19,6 +21,25 @@ are written in TypeScript, and do their heavy CPU work in Rust compiled to WebAs
 Each plugin works on its own and has an on/off switch, so you can adopt one without the others.
 Each package README covers the algorithm, the full API, the measured numbers and the known
 limitations.
+
+## Install
+
+The packages are not on npm yet. Clone the repository (or add it as a git submodule) and include
+its `packages/*` in your pnpm workspace:
+
+```yaml
+# pnpm-workspace.yaml
+packages: ['vendor/threejs-nextgen-plugins/packages/*', '.']
+```
+
+```jsonc
+// package.json
+"dependencies": { "@threejs-nextgen/core": "workspace:*", "@threejs-nextgen/lumina": "workspace:*" }
+```
+
+Requirements: three 0.180 or newer with `WebGLRenderer` (WebGL2), and a bundler that compiles
+TypeScript and supports ES module workers (Vite works; set `worker: { format: 'es' }`). The built
+`.wasm` files are committed, so Rust is only needed to rebuild them.
 
 ## Quick start
 
@@ -48,7 +69,22 @@ renderer.setAnimationLoop(() => {
 });
 ```
 
-Create Lumina before Atmos so that fog, clouds and rain are composited over the lit image.
+Rules that matter:
+
+- Render with `pipeline.render(scene, camera)`, not `renderer.render`.
+- Create Lumina before Atmos, so fog, clouds and rain are composited over the lit image.
+- Call `strata.update(camera, renderer)` and `horde.update(dt, camera)` every frame.
+- Switch a plugin off with its own `enabled` flag.
+
+[`apps/demo/src/showcase/main.ts`](apps/demo/src/showcase/main.ts) is a complete integration of
+every plugin.
+
+## For AI coding agents
+
+[`llms.txt`](llms.txt) is the short, accurate entry point: install facts, a full setup snippet,
+the essential API of each plugin, and the common mistakes. It is also served at the root of the
+demo site. Agents changing this repository should read
+[`CONTRIBUTING-AGENTS.md`](CONTRIBUTING-AGENTS.md).
 
 ## Demos
 

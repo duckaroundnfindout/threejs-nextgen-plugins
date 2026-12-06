@@ -1,7 +1,7 @@
 import { defineConfig } from 'vite';
 import { resolve } from 'node:path';
 
-const pages = ['index', 'strata', 'lumina', 'atmos', 'horde', 'showcase', 'patina'];
+const pages = ['index', 'strata', 'lumina', 'atmos', 'horde', 'showcase', 'lens', 'patina'];
 
 export default defineConfig({
   base: './',
