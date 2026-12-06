@@ -72,7 +72,16 @@ def boundary_loop(T, nverts):
 def implicit_part(name, F, bbox, h, coll, mat, h0=None, curv=0.0, relax=(60, 20, 8, 4, 3)):
     """Mesh a small closed implicit shape (mirror shell, handle, spoiler ...) with analytic normals."""
     h0 = h0 or h * 8
-    V, Q = mesher.mesh_implicit(F, *bbox, h_target=h, h0=h0, curv=curv, relax_iters=relax)
+    # tighten the box to the actual solid so the initial quad box is not wastefully large
+    lo, hi = np.asarray(bbox[0], float), np.asarray(bbox[1], float)
+    g = [np.linspace(lo[k], hi[k], 40) for k in range(3)]
+    G = np.stack(np.meshgrid(*g, indexing='ij'), -1).reshape(-1, 3)
+    inside = F(G) < 0
+    if inside.any():
+        cell = (hi - lo) / 39
+        lo = np.maximum(lo, G[inside].min(0) - cell - h0 * 0.5)
+        hi = np.minimum(hi, G[inside].max(0) + cell + h0 * 0.5)
+    V, Q = mesher.mesh_implicit(F, lo, hi, h_target=h, h0=h0, curv=curv, relax_iters=relax)
     o = bl.mesh_from_np(name, V, Q, coll, mats=[M.get(mat)] if isinstance(mat, str) else mat)
     set_vertex_normals(o, fnormals(F, V))
     return o

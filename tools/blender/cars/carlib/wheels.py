@@ -14,7 +14,7 @@ IN = 0.0254
 class WheelSpec:
     def __init__(self, rim_in=18, width_mm=225, aspect=40, rim_w_in=7.5, style='twin5', spokes=5,
                  dish=0.028, disc_r=0.165, caliper='CarCaliper', tread='sport', pcd=0.1143, lugs=5,
-                 spoke_w=0.026, twist=0.0, lip=0.012, cap_r=0.03):
+                 spoke_w=0.026, twist=0.0, lip=0.016, cap_r=0.03, face_ring=0.022):
         self.R_rim = rim_in * IN / 2
         self.W = width_mm / 1000
         self.R = self.R_rim + width_mm * aspect / 100000
@@ -22,6 +22,7 @@ class WheelSpec:
         self.style, self.spokes, self.dish = style, spokes, dish
         self.disc_r, self.caliper, self.tread = disc_r, caliper, tread
         self.pcd, self.lugs, self.spoke_w, self.twist, self.lip, self.cap_r = pcd, lugs, spoke_w, twist, lip, cap_r
+        self.face_ring = face_ring
 
 
 # --------------------------------------------------------------------------------------- tyre
@@ -118,7 +119,7 @@ def spoke_windows(spec):
     """Window polygons (2D, wheel plane (x, z)) for each style."""
     s = spec.style
     r_hub = 0.075
-    r_out = spec.R_rim - 0.022
+    r_out = spec.R_rim - spec.face_ring
     wins = []
     N = spec.spokes
     tw = spec.twist

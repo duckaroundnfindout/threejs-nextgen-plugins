@@ -14,7 +14,7 @@ import { buildSkyline } from './backdrop';
 import { buildDetails, corrugationTexture } from './details';
 
 /** Car models looked for in public/showcase (car_<name>.glb). */
-export const CAR_NAMES = ['hatch', 'ev', 'apex', 'vandal', 'pocket'];
+export const CAR_NAMES = ['hatch', 'ev', 'jdm'];
 
 export interface CarInstance {
   root: Group;

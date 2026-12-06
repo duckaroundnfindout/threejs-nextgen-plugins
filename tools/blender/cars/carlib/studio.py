@@ -289,3 +289,35 @@ def isolate(collection_names):
         if c:
             c.hide_render = False
             c.hide_viewport = False
+
+
+def zebra(car_collections, stripes=28.0):
+    """Surface check: mirror paint under a striped world (reflection lines expose ripples)."""
+    import bpy
+    from . import materials as M
+    w = bpy.data.worlds.get('ZebraWorld') or bpy.data.worlds.new('ZebraWorld')
+    w.use_nodes = True
+    nt = w.node_tree
+    nt.nodes.clear()
+    tc = nt.nodes.new('ShaderNodeTexCoord')
+    wv = nt.nodes.new('ShaderNodeTexWave')
+    wv.wave_type = 'BANDS'
+    wv.bands_direction = 'Z'
+    wv.inputs['Scale'].default_value = stripes
+    wv.inputs['Distortion'].default_value = 0.0
+    ramp = nt.nodes.new('ShaderNodeValToRGB')
+    ramp.color_ramp.elements[0].position = 0.48
+    ramp.color_ramp.elements[1].position = 0.52
+    em = nt.nodes.new('ShaderNodeBackground')
+    out = nt.nodes.new('ShaderNodeOutputWorld')
+    nt.links.new(tc.outputs['Generated'], wv.inputs['Vector'])
+    nt.links.new(wv.outputs['Fac'], ramp.inputs['Fac'])
+    nt.links.new(ramp.outputs['Color'], em.inputs['Color'])
+    nt.links.new(em.outputs[0], out.inputs['Surface'])
+    bpy.context.scene.world = w
+    M.tune('CarPaint', base=(0.9, 0.9, 0.9), metallic=1.0, rough=0.02, coat=0.0)
+    isolate(car_collections)
+    for c in ('CarStudio', 'CarNight'):
+        cc = bpy.data.collections.get(c)
+        if cc:
+            cc.hide_render = True

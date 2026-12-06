@@ -6,10 +6,10 @@ SPEC = {
     'CarPaint': dict(base=(0.55, 0.02, 0.03), metallic=0.65, rough=0.25, coat=1.0, coat_rough=0.03),
     'CarPaintAccent': dict(base=(0.9, 0.18, 0.02), metallic=0.4, rough=0.3, coat=1.0, coat_rough=0.04),
     'CarGlass': dict(base=(0.004, 0.005, 0.006), metallic=0.0, rough=0.02, spec=0.5),
-    'CarTrim': dict(base=(0.018, 0.018, 0.019), metallic=0.0, rough=0.55),
+    'CarTrim': dict(base=(0.012, 0.012, 0.013), metallic=0.0, rough=0.42),
     'CarChrome': dict(base=(0.9, 0.9, 0.92), metallic=1.0, rough=0.06),
     'CarRubber': dict(base=(0.025, 0.025, 0.026), metallic=0.0, rough=0.82),
-    'CarRim': dict(base=(0.62, 0.63, 0.65), metallic=1.0, rough=0.24),
+    'CarRim': dict(base=(0.72, 0.73, 0.75), metallic=1.0, rough=0.18),
     'CarBrakeDisc': dict(base=(0.35, 0.34, 0.33), metallic=1.0, rough=0.42),
     'CarCaliper': dict(base=(0.75, 0.03, 0.02), metallic=0.0, rough=0.35, coat=0.6),
     'CarHeadlight': dict(base=(0.9, 0.95, 1.0), metallic=0.0, rough=0.15, emit=(0.85, 0.92, 1.0), strength=12.0),
@@ -18,13 +18,17 @@ SPEC = {
     'CarIndicator': dict(base=(0.5, 0.25, 0.0), metallic=0.0, rough=0.2, emit=(1.0, 0.45, 0.0), strength=0.0),
     'CarLampHousing': dict(base=(0.08, 0.08, 0.085), metallic=1.0, rough=0.18),
     'CarUnderglow': dict(base=(0.1, 0.1, 0.1), metallic=0.0, rough=0.5, emit=(0.1, 0.4, 1.0), strength=6.0),
-    'CarPlate': dict(base=(0.85, 0.85, 0.82), metallic=0.0, rough=0.35),
+    'CarPlate': dict(base=(0.045, 0.047, 0.052), metallic=0.0, rough=0.5),
     'CarInterior': dict(base=(0.012, 0.012, 0.013), metallic=0.0, rough=0.7),
 }
 
 
+_TUNED = {}
+
+
 def get(name, paint=None):
-    s = SPEC[name]
+    s = dict(SPEC[name])
+    s.update(_TUNED.get(name, {}))
     m = bpy.data.materials.get(name)
     if m is None:
         m = bpy.data.materials.new(name)
@@ -54,11 +58,19 @@ def get(name, paint=None):
 
 
 def all_mats():
+    """(Re)apply the library defaults to every contract material (drops per-car tuning)."""
+    _TUNED.clear()
     return {n: get(n) for n in SPEC}
 
 
+def tune(name, **kw):
+    """Per-car override of a contract material (e.g. rim colour); same keys as SPEC."""
+    _TUNED.setdefault(name, {}).update(kw)
+    return get(name)
+
+
 def set_paint(rgb):
-    get('CarPaint', paint=rgb)
+    tune('CarPaint', base=tuple(rgb))
 
 
 def set_lights(on=True, scale=1.0):
