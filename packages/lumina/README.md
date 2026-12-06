@@ -57,7 +57,9 @@ workers), Lumina logs a warning and runs **screen-space only**: GI misses fall b
 light, reflection misses fall back to the sky, and DF shadows are disabled, so the sun's
 shadow map is used.
 
-Run the demo with `pnpm dev`, then open `/lumina.html`.
+Run the demo with `pnpm dev`, then open `/lumina.html` (night street with ~130 local lights;
+URL params `lights=0 lshadows=0 bounce=0 emissive=0 adopt=none refl=0 gi=0 quality=… view=lights|lightShadows|reflectionRaw cam=street|curb|high|puddle|car`).
+`/lumina.html?scene=atrium` is the original atrium scene.
 
 ## Scene setup
 
@@ -88,12 +90,12 @@ front face, unless `material.side === DoubleSide`.
 
 ## Quality tiers
 
-| tier | cascades × res | finest voxel | volume rays / update | GI slices × steps | DF shadow steps | contact | SSR steps | SSR res |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `low` | 2 × 64³ | 0.30 m | 2 / every 16 frames | 1 × 6 | 24 | 8 | 16 | half |
-| `medium` | 3 × 64³ | 0.30 m | 3 / 8 | 2 × 8 | 32 | 12 | 24 | half |
-| `high` | 3 × 128³ | 0.15 m | 6 / 8 | 2 × 10 | 48 | 16 | 40 | full |
-| `ultra` | 4 × 128³ | 0.15 m | 8 / 8 | 3 × 14 | 64 | 24 | 64 | full |
+| tier | cascades × res | finest voxel | volume rays / update | GI slices × steps | DF shadow steps | contact | hi-Z SSR steps | SSR res | local-light DF steps | local-light samples / px | local-light contact |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `low` | 2 × 64³ | 0.30 m | 2 / every 16 frames | 1 × 6 | 24 | 8 | 32 | half | 16 | 1 (reservoir) | off |
+| `medium` | 3 × 64³ | 0.30 m | 3 / 8 | 2 × 8 | 32 | 12 | 40 | half | 20 | 2 (strongest + reservoir) | off |
+| `high` | 3 × 128³ | 0.15 m | 6 / 8 | 2 × 10 | 48 | 16 | 56 | full | 28 | 2 | 8 steps |
+| `ultra` | 4 × 128³ | 0.15 m | 8 / 8 | 3 × 14 | 64 | 24 | 80 | full | 40 | 2 | 12 steps |
 
 Each cascade doubles the voxel size. The ranges are about 19 m / 38 m / 77 m (/ 154 m) on
 high/ultra. `lumina.quality = 'medium'` switches tiers at runtime and rebuilds the volume.
@@ -106,18 +108,77 @@ lumina.enabled                         // master switch; restores materials and 
 lumina.quality                         // 'low' | 'medium' | 'high' | 'ultra'
 lumina.gi             = { enabled, intensity = 1, radius = 2.5 /*m, screen-space search*/, thickness = 0.6 /*m, bitmask slab*/, aoOnGI = 0 }
 lumina.ao             = { enabled, intensity = 1 }
-lumina.reflections    = { enabled, intensity = 1, maxRoughness = 1, maxDistance = 40 }
+lumina.reflections    = { enabled, intensity = 1, maxRoughness = 1, maxDistance = 40,
+                          environment = null /*CubeTexture; null = scene.environment*/, envIntensity = 1,
+                          screenHits = true /*look DF hits up on screen*/, probePosition = null /*Vector3*/ }
+lumina.lights         // local lights, see "Local lights" below
 lumina.softShadows    = { enabled, softness = 1.2 /*deg, sun angular radius*/, normalBias = 1, startBias = 1.5 /*voxels*/ }
 lumina.contactShadows = { enabled, length = 0.35 /*m*/ }
 lumina.radianceVolume = { enabled, bounce = 1 /*0 = single bounce*/, emissive = 1 }
 lumina.sky            = { auto, zenith, horizon, ground, intensity }
 lumina.emissiveGroups // Float32Array(16)
 lumina.debugView      // see Quick start
-lumina.stats          // { gpu: {volume, shadows, gbuffer, ssgi, gi-temporal, composite, reflections, final} ms, volumeReady, cascadesValid, workerMs, uploadMs, queuedJobs, triangles, proxies }
+lumina.stats          // { gpu: {volume, shadows, gbuffer, lights, ssgi, gi-temporal, composite, reflections, final} ms, lights, volumeReady, cascadesValid, workerMs, uploadMs, queuedJobs, triangles, proxies }
 ```
 
 `stats.gpu` is filled when `EXT_disjoint_timer_query_webgl2` is available. Values are smoothed
 and arrive a few frames late.
+
+## Local lights
+
+Hundreds of point / spot / sphere / tube / rect lights, evaluated deferred from the G-buffer
+with physical size (shaped speculars), soft shadows traced through Lumina's distance field and
+bounced through the radiance volume. Up to 256 lights are packed per frame (by importance
+if there are more). They do **not** go through three's forward light loop, so the number of
+lights does not change shader variants or main-pass cost.
+
+```ts
+// 1. three lights in the scene are adopted automatically (default adopt = 'all'):
+//    Point → sphere (or tube with userData.luminaLength), Spot → spot, RectArea → rect.
+//    Adopted lights get layers.mask = 0: out of three's forward pass and shadow maps,
+//    so nothing is lit twice. Restored on lumina.enabled = false / lights.enabled = false /
+//    lights.release(light) / when the light leaves the scene.
+lamp.userData.luminaRadius = 0.15;     // physical radius (m), default lights.defaultRadius = 0.06
+lamp.userData.luminaShadow = false;    // no DF shadow for this light
+lamp.userData.luminaRange  = 20;       // rect lights: falloff window
+lamp.userData.luminaLight  = false;    // keep this light in three's forward pass instead
+lumina.lights.adopt = 'flagged';       // only lights with userData.luminaLight = true ('none' = off)
+
+// 2. or declare lights directly (no three object needed); handles are mutable at any time
+const head = lumina.lights.add({
+  type: 'spot', parent: car, position: [0.7, 0.7, 2.1], direction: [0, -0.1, 1],
+  angle: 0.45, penumbra: 0.4, intensity: 2500 /*cd*/, radius: 0.07, range: 40, color: 0xfff1e0,
+});
+lumina.lights.add({ type: 'tube', position: [0, 3, 0], direction: [1, 0, 0], length: 2, radius: 0.03, intensity: 300 });
+lumina.lights.add({ type: 'rect', position: [0, 2, -5], direction: [0, 0, 1], up: [0, 1, 0],
+                    width: 4, height: 2, intensity: 1.5 /*nits*/, twoSided: false, range: 16 });
+head.visible = false; lumina.lights.remove(head);
+
+lumina.lights.enabled / intensity / bounce
+lumina.lights.shadows  = { enabled, softness = 1, contact = true, contactLength = 0.25 }
+lumina.lights.emissive = { enabled, specular = 1, minRadiance = 0.4, shadows = false }
+lumina.lights.forward  = true   // forward Lumina lights on transparent materials + env probe captures
+lumina.lights.stats    // { total, packed, adopted, emitters }
+```
+
+Units match three's physically-correct lights: candela for point/spot/sphere/tube (same
+attenuation window and decay as three, `distance = 0` gets an automatic range where the
+illuminance drops below `lights.cutoff`), nits for rect lights.
+
+**Emissive surfaces as lights.** On `setScene`/`invalidate()`, emissive meshes are fitted with
+analytic lights: `TubeGeometry` (neon) becomes up to 8 tube segments along its path, other
+meshes become a tube, rect or sphere from their bounding box (spheres larger than 1.5 m are
+skipped). Their radiance is `emissive × emissiveIntensity × emissiveMap average`. These lights
+are **specular only** (their diffuse already comes from the radiance volume) and fade in above
+roughness 0.12, so mirror-like surfaces keep the sharp screen/volume reflection of the real
+shape instead of a doubled highlight. Opt out per mesh with `userData.luminaLight = false`,
+force a shape with `userData.luminaLightShape = 'tube' | 'rect' | 'sphere' | 'none'`.
+
+**Transparent / forward-only surfaces (glass).** They are not in the G-buffer. When
+`lights.forward` is on, Lumina's packed lights are evaluated in the forward shader of
+transparent `MeshStandardMaterial`/`MeshPhysicalMaterial` (same BRDF, all lights in the table,
+no tiles), **without shadows**. The same forward path lights opaque surfaces in non-main
+renders (CubeCamera env probes), so probes see lamp-lit streets.
 
 ## How it works
 
@@ -222,15 +283,58 @@ This runs at half resolution on a packed linear-depth + view-normal buffer.
 - Wet surfaces need no special casing. Lower roughness (for example via `roughnessMap`, or
   Atmos' wetness) makes them reflect more.
 
+### 6b. Hi-Z reflections and the off-screen path (current)
+
+The linear march above has been replaced:
+
+- A **hi-Z pyramid** of `q = 1/linearDepth` (max reduction, 9 levels, two atlases so a level is
+  always read from the other target) is built each frame. `q` is linear in screen space, so the
+  reflected ray is a straight line in (pixel, q) and is traced hierarchically: exact crossing per
+  pixel instead of fixed steps, which removes the step banding / sawtooth on curved car paint.
+  A thickness test (0.08 m + 2 % of depth) lets rays pass behind objects.
+- **Misses** trace a cone through the DF. At the DF hit `H`: (1) if `H` projects on screen and
+  the depth matches, the lit buffer is sampled there (`reflections.screenHits`); (2) else the
+  **environment probe** (`reflections.environment` or `scene.environment`, a CubeTexture, e.g.
+  an Atmos/CubeCamera capture) is sampled in the direction *probe centre → H* (parallax
+  correction through the DF hit distance), but only if a DF trace from the probe centre reaches
+  `H` (otherwise the probe saw something else); (3) else the radiance volume. Rays leaving the
+  volume sample the probe in the reflected direction, or the analytic sky. Probe mip =
+  `maxLod·(1−(1−r)²)`. The probe centre is `reflections.probePosition`, else
+  `ctx.shared 'envProbePosition'`, else the camera position (raised to y ≥ 1.2).
+
 ### 7. Composite: `DIFFUSE_COMPOSITE_FRAG`, `FINAL_COMPOSITE_FRAG`
 
 `out = lit + albedo·(1−metal)·GI·π·gi.intensity` (the GI term is AO'd), then
 `+ (F0·A + B)·specOcc·reflection·reflections.intensity`. Here A and B come from Karis'
 analytic environment-BRDF fit and `specOcc` is derived from AO. Metals get no diffuse GI.
 
+### 8. Local lights: `lights.ts`, `lights-glsl.ts`, `lightSampleFrag`
+
+1. **Table** (CPU, per frame, no allocation): lights resolve their world transform, the top
+   256 by `intensity / distance²` are written into an RGBA32F texture (6 texels each: data +
+   bounding sphere; spot cones get a tight sphere). Diffuse-capable lights come first.
+2. **Tile culling** (GPU, 16×16 px tiles): each tile's depth range from the half-res depth and
+   its four side planes are tested against the bounding spheres; result is a 256-bit mask in
+   two RGBA32UI targets.
+3. **Shading** in the diffuse composite: for each bit in the tile mask, the exact unshadowed
+   BRDF: GGX with Karis' representative point and energy normalisation for spheres/tubes,
+   horizon-clipped sphere irradiance, Karis line-light diffuse for tubes, LTC (three's
+   tables) for rects.
+4. **Shadows** use the ratio estimator (Heitz et al. 2018): at half res, the strongest light in
+   the tile mask (medium+) plus one light picked by weighted reservoir sampling are traced
+   through the DF (cone-like soft shadow, aperture = light size / distance, stops 1.5 voxels
+   short of the light) plus an optional short screen-space contact march.
+   `Σ shadowed / Σ unshadowed` per channel is stored, denoised by the GI temporal (age 16)
+   and spatial filters, upsampled depth/normal-aware and multiplied onto the exact full-res
+   sum. Noise lives only in a smooth ratio, so still frames converge and do not boil.
+5. **Bounce**: when the radiance volume relights a voxel it adds the exact unshadowed sum of
+   the diffuse lights whose sphere covers it, with one reservoir-picked DF shadow ray, and runs
+   it through the volume's existing temporal/neighbour filter. SSGI and off-screen
+   reflections then pick up coloured bounce from street lamps and signs.
+
 ## Performance
 
-Measured on an **RTX 4090** (Chromium headless, ANGLE→GL, vsync off) with the demo scene
+Measured on an **RTX 4090** (Chromium headless, ANGLE→GL, vsync off) with the atrium scene (`?scene=atrium`, measured before local lights existed)
 (34 k static triangles voxelised, 74–78 k triangles drawn, 3 dynamic proxies) and the default
 camera. `gpu.lumina` is the sum of Lumina's own GPU passes from timer queries. It excludes
 the main scene pass, which gets *cheaper* with Lumina because the sun's shadow map is no
@@ -252,6 +356,26 @@ Breakdown at 1080p, high: volume update 0.69 · shadow mask 0.24 · half-res G-b
 SSILVB 0.57 · GI temporal+spatial 0.08 · diffuse composite 0.07 · reflections + temporal 0.22 ·
 final 0.03 ms.
 
+**Night street with local lights** (`lumina.html`, default camera, 1920×1080, 131 packed lights:
+26 adopted SpotLights, 78 emissive-fitted lights, 27 user lights incl. 2 cars with moving
+head/tail lights, ~100 overlapping the view; numbers are a typical run on a GPU shared with
+other work, ±15 %):
+
+| tier | Lumina GPU total | of which lights (tiles + shadows + denoise) | composite | reflections | volume |
+| --- | --- | --- | --- | --- | --- |
+| low | 1.9–2.1 ms | 0.28–0.31 | 0.47–0.52 | 0.22–0.26 | 0.29 |
+| medium | 1.6–1.7 ms | 0.21 | 0.25–0.26 | 0.20 | 0.30–0.32 |
+| high | 2.6–2.8 ms | 0.26–0.34 | 0.25–0.27 | 0.51–0.57 | 0.72–0.80 |
+| ultra | ~3.9 ms | 0.29 | 0.25 | 0.65 | 1.39 |
+
+High, same view, lights off: 2.13 ms (local lights add ≈ 0.65 ms for 131 lights: 0.3 tile
+cull + shadow sampling + denoise, 0.18 shading in the composite, 0.1–0.15 volume injection).
+The hi-Z reflection pass costs about the same as the old linear march (0.5 ms at full res).
+The low tier currently measures *higher* than medium in the composite pass with lights on;
+not yet explained (see limitations). Still-frame stability at high, 720p, three frames 400 ms
+apart: mean |Δ| 0.15/255, 0.013 % of pixels change by more than 8/255 (sub-pixel distant
+geometry only).
+
 Worker time is about 5–8 ms per slab job, off the main thread. Uploads are budgeted to
 ≤ 400 k voxels per frame, which in practice is < 0.5 ms of main-thread time while scrolling
 and 0 ms when the camera is still.
@@ -267,16 +391,33 @@ the scene (`setScene`/`invalidate`) allocates and transfers triangle buffers to 
 - **Thin geometry**: walls thinner than about 1 voxel leak volume light through them.
   Objects smaller than a voxel are missing from the volume, so they get no off-screen bounce
   and no DF shadow; contact shadows partly cover the latter.
-- **Only the sun and emissive surfaces inject light** into the volume. Point and spot lights
-  light what they hit directly, but they do not bounce.
+- **Local lights**: max 256 per frame (importance-sorted beyond that; lights can pop at the
+  cut). Shadows only exist where the DF has geometry: objects thinner than a voxel and
+  dynamic objects outside their proxies do not shadow lamps (contact shadows help on high).
+  The shadow ratio is shared per pixel, so a pixel lit by two differently coloured lights,
+  one of them shadowed, gets an approximate colour in the penumbra. On fast motion the
+  shadow ratio ghosts for a few frames (no velocity buffer yet).
+- Emissive-fitted lights are **unshadowed** by default (`lights.emissive.shadows`): fitted
+  lights mounted against walls self-shadow in the DF. Their specular can leak through thin
+  geometry. Large or oddly shaped emissive meshes are approximated by one box-fitted light.
+- Adopted three lights are hidden from three's forward pass with `layers.mask = 0`. Code that
+  reads `light.layers` or toggles them will fight with this. If the pipeline is disabled
+  without `lumina.enabled = false`, adopted lights stay hidden.
+- **Glass / transparent** surfaces get Lumina lights unshadowed in the forward pass and no
+  tile culling (cost scales with the full table on those pixels only).
+- Sphere/tube energy normalisation and the Karis line diffuse are approximations (the
+  usual real-time ones); LTC is used only for rects.
+- The low tier's composite is unexpectedly more expensive than medium's with many lights.
 - **Dynamic objects** are analytic box/sphere proxies. They shadow and occlude, but they do
   not bounce colour or emit in the volume. Screen-space GI still picks up their colour while
   they are visible. Skinned meshes are skipped, and morph targets are ignored (the base pose is voxelised).
-- **Transparent materials** are not lit by Lumina: they keep three's ambient and env, and they
-  are not in the G-buffer. Meshes with `transparent && opacity < 0.5` are also left out of the volume.
-- **Off-screen reflections** come from the radiance volume, so they are blurry and voxel-coarse
-  (0.15–0.3 m). On mirror-like floors seen from steep angles (demo `cam=3`), stretched,
-  low-detail reflections of columns can appear where SSR has no data.
+- **Transparent materials** get no GI/AO/SSR: they keep three's ambient and env (plus forward
+  local lights, above), and they are not in the G-buffer. Meshes with `transparent && opacity < 0.5` are also left out of the volume.
+- **Off-screen reflections** use the env probe where the probe can see the DF hit point, else
+  the radiance volume (blurry, voxel-coarse, 0.15–0.3 m). Probe captures are only as fresh as
+  the app makes them, `scene.environmentRotation` is ignored, and the env must be a
+  CubeTexture (equirect/PMREM 2D textures are not used). Where neither probe nor volume
+  matches, stretched low-detail reflections can still appear at puddle edges.
 - **Volume radiance noise**: thin, bright emitters can still produce faint mottling on
   surfaces lit mostly by those emitters (night scene columns). It is temporally stable, not
   boiling.
@@ -294,6 +435,8 @@ the scene (`setScene`/`invalidate`) allocates and transfers triangle buffers to 
 | `src/lumina.ts` | Effect, tiers, knobs, pass orchestration, material/light management |
 | `src/volume.ts` | clipmap cascades, worker jobs, uploads, radiance scheduling |
 | `src/glsl.ts` | all shaders (world tracing chunk, radiance update, shadow mask, SSILVB, denoisers, SSR, composites, debug) |
+| `src/lights.ts` | `lumina.lights`: user lights, adoption of three lights, emissive fitting, packing |
+| `src/lights-glsl.ts` | light table layout, BRDF (GGX, representative point, LTC), tile culling |
 | `src/material-patch.ts` | chained `onBeforeCompile` patch (sun mask, ambient/spec replacement) |
 | `src/scene-extract.ts` | scene → triangles/materials, dynamic proxies |
 | `src/voxelizer.worker.ts`, `crate/` | WASM voxeliser (`node scripts/build-wasm.mjs lumina`) |

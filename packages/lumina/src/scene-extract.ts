@@ -47,7 +47,7 @@ const avgCache = new WeakMap<Texture, Color | null>();
 let avgCanvas: OffscreenCanvas | HTMLCanvasElement | null = null;
 
 /** Average colour of a texture image (linear), cached. Null if unavailable (e.g. not loaded). */
-function textureAverage(tex: Texture | null | undefined): Color | null {
+export function textureAverage(tex: Texture | null | undefined): Color | null {
   if (!tex) return null;
   if (avgCache.has(tex)) return avgCache.get(tex)!;
   const img = tex.image as { width?: number; height?: number; data?: ArrayLike<number> } | undefined;

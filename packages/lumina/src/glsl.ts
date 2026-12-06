@@ -9,6 +9,7 @@
  *     voxels and 0 for empty / inside-geometry voxels, so trilinear lookups renormalise.
  */
 import { GLSL_COMMON } from '@threejs-nextgen/core';
+import { BITS_CHUNK, LIGHT_EVAL_CHUNK, LIGHT_TEXELS, LIGHT_UNIFORMS, MAX_LIGHTS, TILE_READ_CHUNK, TILE_SIZE, TILE_WORDS } from './lights-glsl';
 
 export const MAX_CASCADES = 4;
 export const MAX_PROXIES = 16;
@@ -124,11 +125,64 @@ float lSoftShadow(vec3 P, vec3 N, vec3 L, float tanA, float maxT, float normalBi
   return res * res * (3.0 - 2.0 * res);
 }
 
+// Soft shadow towards a local light: march (0, maxT] from P along dir (unit). tanA = angular
+// radius of the light as seen from P. Same estimator as the sun, bounded so the trace stops
+// before it reaches the light's own housing / emitter geometry.
+#ifdef LOCAL_SHADOW_STEPS
+float lSoftShadowTo(vec3 P, vec3 N, vec3 dir, float maxT, float tanA) {
+  int c0 = lCascade(P);
+  if (c0 < 0) return 1.0;
+  float v0 = uCasMin[c0].w;
+  vec3 ro = P + N * v0;
+  float t = v0 * 0.75;
+  if (maxT <= t) return 1.0;
+  float res = 1.0;
+  for (int i = 0; i < LOCAL_SHADOW_STEPS; i++) {
+    vec3 p = ro + dir * t;
+    int c = lCascade(p);
+    if (c < 0) break;
+    float v = uCasMin[c].w;
+    float raw = lDFRaw(c, p);
+    float dp = lProxyDF(p);
+    float d = min(raw - 0.5 * v, dp);
+    if (raw < LUMINA_TRUNC * v * 0.95 || dp < raw) res = min(res, d / (t * tanA));
+    if (res < 0.0) break;
+    t += max(min(lStepDist(c, p, raw) + 0.5 * v, dp + 0.5 * v), 0.4 * v);
+    if (t > maxT) break;
+  }
+  res = clamp(res, 0.0, 1.0);
+  return res * res * (3.0 - 2.0 * res);
+}
+#endif
+
+// Distance to the first surface along a ray (-1 if none within tMax / the volume).
+float lTraceDist(vec3 ro, vec3 rd, float t0, float tMax) {
+  float t = t0;
+  for (int i = 0; i < 24; i++) {
+    vec3 p = ro + rd * t;
+    int c = lCascade(p);
+    if (c < 0) return -1.0;
+    float v = uCasMin[c].w;
+    float raw = lDFRaw(c, p);
+    float d = min(raw - 0.5 * v, lProxyDF(p));
+    if (d < 0.15 * v) return t;
+    t += max(lStepDist(c, p, raw), 0.35 * v);
+    if (t > tMax) return -1.0;
+  }
+  return t;
+}
+
 // Trace a (fat) ray through the clipmap and return the radiance of the first surface hit.
 // coneTan widens the footprint: wide cones step into coarser cascades (= prefiltered radiance).
 // Returns vec4(rgb, 1) on hit, vec4(0) when the ray leaves the volume (caller adds the sky).
+vec4 lTraceHit(vec3 ro, vec3 rd, float t0, float tMax, float coneTan, out float tHit);
 vec4 lTraceRadiance(vec3 ro, vec3 rd, float t0, float tMax, float coneTan) {
+  float th;
+  return lTraceHit(ro, rd, t0, tMax, coneTan, th);
+}
+vec4 lTraceHit(vec3 ro, vec3 rd, float t0, float tMax, float coneTan, out float tHit) {
   float t = t0;
+  tHit = -1.0;
   for (int i = 0; i < TRACE_STEPS; i++) {
     vec3 p = ro + rd * t;
     int c = lCascade(p);
@@ -144,12 +198,14 @@ vec4 lTraceRadiance(vec3 ro, vec3 rd, float t0, float tMax, float coneTan) {
     float eps = max(0.1 * v, 0.5 * foot);
     if (d < eps) {
       vec4 r = lRadRaw(c, p - rd * (0.75 * v));
+      tHit = t;
       return vec4(r.a > 0.02 ? r.rgb / r.a : vec3(0.0), 1.0);
     }
     t += max(min(lStepDist(c, p, raw), dp), 0.35 * v);
     if (t > tMax) return vec4(0.0);
   }
   // ran out of steps: assume blocked (no sky leak), use whatever radiance is around
+  tHit = t;
   vec3 p = ro + rd * t;
   int c = lCascade(p);
   if (c < 0) return vec4(0.0);
@@ -204,8 +260,14 @@ export function radianceUpdateFrag(numCascades: number, cascade: number, rays: n
   return /* glsl */ `
 #define SHADOW_STEPS 40
 #define TRACE_STEPS 28
+#define LOCAL_SHADOW_STEPS 24
 ${GLSL_COMMON}
 ${worldChunk(numCascades)}
+${LIGHT_UNIFORMS}
+${LIGHT_EVAL_CHUNK}
+uniform float uLightsInject;   // 0 = local lights do not bounce
+uniform int uLightDiffCount;   // lights with a diffuse term come first in the table
+uniform float uLightIntensity;
 uniform highp sampler3D uSurf;
 uniform highp sampler3D uGroup;
 uniform highp sampler3D uInd;
@@ -291,7 +353,48 @@ void main() {
       float lum = dot(L, vec3(0.2126, 0.7152, 0.0722));
       ind += L * (uFireflyClamp / max(uFireflyClamp, lum));
     }
-    ind *= 1.0 / float(${rays});
+    ind *= uBounce / float(${rays});
+    // local lights (many-lights path): exact unshadowed sum, one DF shadow ray towards a light
+    // picked proportionally to its contribution (weighted reservoir), unbiased per channel.
+    // The estimate is noisy per voxel; it goes through the same spatio-temporal filter as the
+    // indirect rays below.
+    if (uLightsInject > 0.5 && uLightDiffCount > 0) {
+      uint seed = uint(vox.x * 73.0 + vox.y * 9157.0 + vox.z * 31337.0) * 747796405u + uint(uFrame) * 2891336453u;
+      vec3 exact = vec3(0.0);
+      vec3 pickC = vec3(0.0);
+      float pickF = 0.0, W = 0.0;
+      int pick = -1;
+      for (int i = 0; i < ${MAX_LIGHTS}; i++) {
+        if (i >= uLightDiffCount) break;
+        vec4 bs = texelFetch(tLights, ivec2(${LIGHT_TEXELS}, i), 0);
+        vec3 dd = p - bs.xyz;
+        if (dot(dd, dd) > bs.w * bs.w) continue;
+        LLight Lt = lFetchLight(tLights, i);
+        if (Lt.diffMul <= 0.0) continue;
+        vec3 dI, sI;
+        lEval(Lt, ro, n, n, n, 1.0, vec3(0.0), false, tLTC1, tLTC2, dI, sI);
+        vec3 c = dI * Lt.diffMul;
+        float f = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        if (f <= 0.0) continue;
+        if ((Lt.flags & 1) == 0) { exact += c; continue; }
+        W += f;
+        seed = seed * 747796405u + 2891336453u;
+        if (float(seed >> 8u) * (1.0 / 16777216.0) * W < f) { pick = i; pickC = c; pickF = f; }
+      }
+      vec3 El = exact;
+      if (pick >= 0) {
+        LLight Lt = lFetchLight(tLights, pick);
+        float size;
+        vec3 T = lShadowTarget(Lt, ro, size);
+        vec3 Lv = T - ro;
+        float D = length(Lv);
+        int ct = lCascade(T);
+        float vt = ct >= 0 ? uCasMin[ct].w : 4.0 * v;
+        float vis = lSoftShadowTo(ro, n, Lv / max(D, 1e-4), D - size - 1.5 * vt, clamp(size / max(D, 1e-3), 0.02, 0.8));
+        El += pickC * (W / pickF) * vis;
+      }
+      ind += El * (uLightIntensity / PI);
+    }
     // spatio-temporal denoise of the indirect term: history of this voxel + its neighbours in
     // the surface's tangent plane (same side, similar distance), like a tiny irradiance cache
     vec4 h0 = texelFetch(uInd, tex, 0);
@@ -314,7 +417,7 @@ void main() {
     }
     vec3 indF = hw > 0.0 ? mix(hist / hw, ind, uBlend) : ind;
     outInd = vec4(indF, 1.0);
-    Lo = albedo * (E * (1.0 / PI) + indF * uBounce);
+    Lo = albedo * (E * (1.0 / PI) + indF);
   }
   // voxels whose centre sits (almost) on the surface have unreliable gradients / sidedness:
   // give them little weight so lookups (which happen ~1 voxel off the surface) use cleaner ones
@@ -689,11 +792,16 @@ vec2 envBRDFApprox(float NoV, float r) {
 export const DIFFUSE_COMPOSITE_FRAG = /* glsl */ `
 ${VIEW_CHUNK}
 ${UPSAMPLE_CHUNK}
+${LIGHT_UNIFORMS}
+${LIGHT_EVAL_CHUNK}
+${BITS_CHUNK}
+${TILE_READ_CHUNK}
 uniform sampler2D tInput;
 uniform sampler2D tNormal;
 uniform sampler2D tAlbedo;
 uniform sampler2D tGI;
 uniform sampler2D tGB;
+uniform sampler2D tVis;
 uniform vec2 uHalfRes;
 uniform float uGIOn;
 uniform float uAOOn;
@@ -704,37 +812,103 @@ uniform vec3 uAmbient;
 uniform vec3 uHemiSky;
 uniform vec3 uHemiGround;
 uniform float uIndirectOn;
+uniform float uLightsOn;
+uniform float uLightShadowOn;
+uniform float uLightIntensity;
+uniform int uLightDebug;      // 1: output local lights only
 out vec4 fragColor;
 void main() {
   ivec2 fp = ivec2(gl_FragCoord.xy);
   vec4 hdr = texelFetch(tInput, fp, 0);
   float d = texelFetch(tDepth, fp, 0).r;
-  if (d >= 1.0 || uIndirectOn < 0.5) { fragColor = hdr; return; }
   vec4 nr = texelFetch(tNormal, fp, 0);
-  if (dot(nr.xyz, nr.xyz) < 0.01) { fragColor = hdr; return; }
+  if (d >= 1.0 || dot(nr.xyz, nr.xyz) < 0.01) { fragColor = uLightDebug == 1 ? vec4(0.0) : hdr; return; }
   vec4 am = texelFetch(tAlbedo, fp, 0);
   vec3 N = normalize(nr.xyz);
   float z = linearizeDepth(d, uNear, uFar);
-  vec4 gi = upsampleHalf(tGI, tGB, uHalfRes, gl_FragCoord.xy, z, N);
   vec3 P = viewFromLinear(gl_FragCoord.xy * uInvRes, z);
-  float NoV = clamp(dot(N, normalize(-P)), 0.0, 1.0);
-  vec2 ab = envBRDFApprox(NoV, nr.a);
-  float specD = 0.04 * ab.x + ab.y;
-  vec3 diffAlbedo = am.rgb * (1.0 - am.a) * (1.0 - specD);
-  float ao = uAOOn > 0.5 ? mix(1.0, gi.a, uAOIntensity) : 1.0;
-  vec3 irr;
-  if (uGIOn > 0.5) {
-    irr = gi.rgb * uGIIntensity * mix(1.0, ao, uAOOnGI);
-  } else {
-    vec3 Nw = dirToWorld(N);
-    irr = (uAmbient + mix(uHemiGround, uHemiSky, Nw.y * 0.5 + 0.5)) * ao;
+  vec3 outc = hdr.rgb;
+  if (uIndirectOn > 0.5) {
+    vec4 gi = upsampleHalf(tGI, tGB, uHalfRes, gl_FragCoord.xy, z, N);
+    float NoV = clamp(dot(N, normalize(-P)), 0.0, 1.0);
+    vec2 ab = envBRDFApprox(NoV, nr.a);
+    float specD = 0.04 * ab.x + ab.y;
+    vec3 diffAlbedo = am.rgb * (1.0 - am.a) * (1.0 - specD);
+    float ao = uAOOn > 0.5 ? mix(1.0, gi.a, uAOIntensity) : 1.0;
+    vec3 irr;
+    if (uGIOn > 0.5) {
+      irr = gi.rgb * uGIIntensity * mix(1.0, ao, uAOOnGI);
+    } else {
+      vec3 Nw = dirToWorld(N);
+      irr = (uAmbient + mix(uHemiGround, uHemiSky, Nw.y * 0.5 + 0.5)) * ao;
+    }
+    outc += diffAlbedo * irr;
   }
-  fragColor = vec4(hdr.rgb + diffAlbedo * irr, hdr.a);
+  vec3 lights = vec3(0.0);
+  if (uLightsOn > 0.5) {
+    vec3 Pw = toWorld(P);
+    vec3 Nw = normalize(dirToWorld(N));
+    vec3 V = normalize(uCamPos - Pw);
+    vec3 R = reflect(-V, Nw);
+    float rough = nr.a;
+    vec3 diffC = am.rgb * (1.0 - am.a) / PI;
+    vec3 F0 = mix(vec3(0.04), am.rgb, am.a);
+    ivec2 tile = fp / ${TILE_SIZE};
+    uvec4 w0 = texelFetch(tTiles0, tile, 0);
+    uvec4 w1 = texelFetch(tTiles1, tile, 0);
+    for (int k = 0; k < ${TILE_WORDS * 4}; k++) {
+      uint bits = lTileWord(w0, w1, k);
+      for (int j = 0; j < 32; j++) {
+        if (bits == 0u) break;
+        int b = lLowestBit(bits);
+        bits &= bits - 1u;
+        LLight Lt = lFetchLight(tLights, k * 32 + b);
+        vec3 dI, sI;
+        lEval(Lt, Pw, Nw, V, R, rough, F0, true, tLTC1, tLTC2, dI, sI);
+        float sw = (Lt.flags & 4) != 0 ? lEmitterSpecWeight(rough) : 1.0;
+        lights += diffC * dI * Lt.diffMul + sI * (Lt.specMul * sw);
+      }
+    }
+    vec3 vis = uLightShadowOn > 0.5 ? upsampleHalf(tVis, tGB, uHalfRes, gl_FragCoord.xy, z, N).rgb : vec3(1.0);
+    lights *= vis * uLightIntensity;
+  }
+  fragColor = uLightDebug == 1 ? vec4(lights, 1.0) : vec4(outc + lights, hdr.a);
 }`;
 
 // ---------------------------------------------------------------------------------------------
-// Reflections: deterministic mirror ray, screen-space march + world-volume fallback;
-// roughness handled as a cone (prefiltered: lit mip chain on screen, coarser cascades off screen).
+// Hi-Z pyramid of q = 1 / linearDepth (MAX = closest; sky = 0). q is linear in screen space, so a
+// reflection ray is a straight line in (pixel, q). Level 0 is read straight from the depth buffer;
+// odd levels live in atlas A, even levels (>= 2) in atlas B, so a level is always built from the
+// other atlas (no feedback loop) and the tracer can index levels dynamically.
+// ---------------------------------------------------------------------------------------------
+export const HIZ_MAX_LEVELS = 9;
+export const HIZ_BUILD_FRAG = /* glsl */ `
+${GLSL_COMMON}
+uniform highp sampler2D tSrc;
+uniform vec4 uSrcOff;
+uniform vec4 uDstOff;
+uniform float uFromDepth;
+uniform float uNear;
+uniform float uFar;
+out vec4 fragColor;
+float q(ivec2 p) {
+  p = min(p, ivec2(uSrcOff.zw) - 1);
+  float v = texelFetch(tSrc, p + ivec2(uSrcOff.xy), 0).r;
+  if (uFromDepth > 0.5) v = v >= 1.0 ? 0.0 : 1.0 / linearizeDepth(v, uNear, uFar);
+  return v;
+}
+void main() {
+  ivec2 o = (ivec2(gl_FragCoord.xy) - ivec2(uDstOff.xy)) * 2;
+  fragColor = vec4(max(max(q(o), q(o + ivec2(1, 0))), max(q(o + ivec2(0, 1)), q(o + ivec2(1, 1)))));
+}`;
+
+// ---------------------------------------------------------------------------------------------
+// Reflections: deterministic mirror ray. Screen space: hierarchical (hi-Z) trace, exact crossing
+// per pixel, so no step banding on curved surfaces. Misses: DF cone trace; the hit point is then
+// looked up (1) on screen, (2) in the scene probe (scene.environment), parallax-corrected through
+// the hit and validated by a DF visibility trace from the probe centre, (3) in the radiance volume.
+// Rays that leave the volume see the probe (or the analytic sky). Roughness = cone (lit mip chain
+// on screen, probe mips / coarser cascades off screen).
 // ---------------------------------------------------------------------------------------------
 export function reflectionFrag(numCascades: number, steps: number, halfRes: boolean): string {
   return /* glsl */ `
@@ -744,6 +918,17 @@ ${VIEW_CHUNK}
 ${numCascades > 0 ? worldChunk(numCascades) : `uniform vec3 uSkyZenith;\nuniform vec3 uSkyHorizon;\nuniform vec3 uSkyGround;\nvec3 lSky(vec3 d){ vec3 up = mix(uSkyHorizon, uSkyZenith, sqrt(clamp(d.y,0.0,1.0))); return d.y >= 0.0 ? up : mix(uSkyHorizon, uSkyGround, clamp(-d.y*4.0,0.0,1.0)); }`}
 uniform sampler2D tNormal;
 uniform sampler2D tLit;
+uniform highp sampler2D tHizA;
+uniform highp sampler2D tHizB;
+uniform vec4 uHizOff[${HIZ_MAX_LEVELS}];
+uniform int uHizLevels;
+uniform samplerCube tEnv;
+uniform float uEnvOn;
+uniform float uEnvMaxLod;
+uniform float uEnvFlip;
+uniform float uEnvIntensity;
+uniform vec3 uProbePos;
+uniform float uScreenHitOn;
 uniform float uMaxRough;
 uniform float uMaxDist;
 uniform float uWorldOn;
@@ -752,15 +937,111 @@ uniform vec3 uAmbient;
 uniform vec2 uLitSize;
 out vec4 fragColor;
 
-vec3 missRadiance(vec3 Pw, vec3 Nw, vec3 Rw, float coneTan) {
+vec3 envSample(vec3 d, float lod) {
+  return textureLod(tEnv, vec3(uEnvFlip * d.x, d.yz), lod).rgb * uEnvIntensity;
+}
+float hizQ(int level, ivec2 cell) {
+  if (level == 0) {
+    float d = texelFetch(tDepth, cell, 0).r;
+    return d >= 1.0 ? 0.0 : 1.0 / linearizeDepth(d, uNear, uFar);
+  }
+  vec4 o = uHizOff[level];
+  ivec2 c = min(cell, ivec2(o.zw) - 1) + ivec2(o.xy);
+  return (level & 1) == 1 ? texelFetch(tHizA, c, 0).r : texelFetch(tHizB, c, 0).r;
+}
+// Returns the ray parameter of the first crossing (or -1). Cells where the ray is already
+// behind the surface by more than the thickness are skipped one pixel at a time, so rays pass
+// behind thin objects instead of stopping on them.
+float hizTrace(vec2 s0, float q0, vec2 ds, float dq) {
+  float len = length(ds);
+  if (len < 2.0) return -1.0;
+  vec2 inv = 1.0 / vec2(abs(ds.x) < 1e-5 ? 1e-5 : ds.x, abs(ds.y) < 1e-5 ? 1e-5 : ds.y);
+  vec2 dir = step(0.0, ds);
+  float eps = 0.02 / len;
+  float t = 1.5 / len;
+  int level = 0;
+  int maxL = uHizLevels - 1;
+  for (int i = 0; i < ${steps}; i++) {
+    if (t >= 1.0) return -1.0;
+    vec2 s = s0 + ds * t;
+    float q = q0 + dq * t;
+    float cs = exp2(float(level));
+    vec2 cell = floor(s / cs);
+    vec2 tb = ((cell + dir) * cs - s0) * inv;
+    float tExit = min(tb.x, tb.y);
+    float zq = hizQ(level, ivec2(cell));
+    float tCross = q <= zq ? t : (dq < 0.0 ? (zq - q0) / dq : 2.0);
+    if (tCross < tExit) {
+      if (level == 0) {
+        float tc = max(t, tCross);
+        float rayZ = 1.0 / max(q0 + dq * tc, 1e-6);
+        float sceneZ = 1.0 / max(zq, 1e-6);
+        if (rayZ - sceneZ < 0.08 + 0.02 * sceneZ) return tc;
+        t = tExit + eps;
+      } else {
+        t = max(t, tCross);
+        level--;
+      }
+    } else {
+      t = tExit + eps;
+      level = min(level + 1, maxL);
+    }
+  }
+  return -1.0;
+}
+
+vec3 missRadiance(vec3 Pw, vec3 Nw, vec3 Rw, float rough, float coneTan, out float dist) {
+  float lod = uEnvMaxLod * (1.0 - (1.0 - rough) * (1.0 - rough));
+  dist = 60.0;
 #if ${numCascades} > 0
   if (uWorldOn > 0.5) {
     int c0 = lCascade(Pw);
     float v0 = c0 >= 0 ? uCasMin[c0].w : 0.2;
-    vec4 hit = lTraceRadiance(Pw + Nw * (0.6 * v0), Rw, 0.6 * v0, 120.0, coneTan);
-    if (hit.a > 0.5) return hit.rgb;
+    vec3 ro = Pw + Nw * (0.6 * v0);
+    float th;
+    vec4 hit = lTraceHit(ro, Rw, 0.6 * v0, 120.0, coneTan, th);
+    if (hit.a > 0.5) {
+      vec3 H = ro + Rw * th;
+      dist = th;
+      int ch = lCascade(H);
+      float vh = ch >= 0 ? uCasMin[ch].w : v0;
+      vec3 base = hit.rgb;
+      // (2) the scene probe, re-aimed through the hit point; only where the probe saw H
+      if (uEnvOn > 0.5) {
+        vec3 dP = H - uProbePos;
+        float dl = length(dP);
+        dP /= max(dl, 1e-4);
+        float tc = lTraceDist(uProbePos, dP, 0.05, dl + 4.0 * vh);
+        float tol = 2.0 * vh + 0.03 * dl;
+        float valid = tc < 0.0 ? 0.0 : 1.0 - smoothstep(tol, 2.0 * tol, abs(tc - dl));
+        base = mix(base, envSample(dP, lod), valid);
+      }
+      // (1) the hit point is often on screen even when the screen march could not reach it
+      if (uScreenHitOn > 0.5) {
+        vec3 Hv = (uView * vec4(H, 1.0)).xyz;
+        if (Hv.z < -uNear) {
+          vec4 hc = uProj * vec4(Hv, 1.0);
+          vec2 huv = hc.xy / hc.w * 0.5 + 0.5;
+          if (all(greaterThan(huv, vec2(0.0))) && all(lessThan(huv, vec2(1.0)))) {
+            float hz = -Hv.z;
+            float sz = linDepthAt(huv);
+            float tol = 1.5 * vh + 0.02 * hz;
+            float w = 1.0 - smoothstep(tol, 2.0 * tol, abs(sz - hz));
+            vec2 e = smoothstep(vec2(0.0), vec2(0.05), huv) * smoothstep(vec2(0.0), vec2(0.05), 1.0 - huv);
+            w *= e.x * e.y;
+            if (w > 0.0) {
+              float footPx = max(coneTan * th, 0.35 * vh) * uProj[1][1] * 0.5 * uRes.y / hz;
+              float lodS = clamp(log2(max(footPx * (uLitSize.y / uRes.y), 1.0)), 0.0, 6.0);
+              base = mix(base, textureLod(tLit, huv, lodS).rgb, w);
+            }
+          }
+        }
+      }
+      return base;
+    }
   }
 #endif
+  if (uEnvOn > 0.5) return envSample(Rw, lod);
   return uSkyOn > 0.5 ? lSky(Rw) : uAmbient;
 }
 
@@ -789,63 +1070,26 @@ void main() {
   if (rough < 0.62) {
     float maxLen = uMaxDist;
     if (R.z > 0.0) maxLen = min(maxLen, (-P.z - uNear * 1.5) / R.z);
-    vec3 ro = P + N * (0.01 + 0.002 * z);
+    vec3 ro = P + N * (0.005 + 0.001 * z);
     vec3 re = ro + R * maxLen;
     vec4 c0 = uProj * vec4(ro, 1.0);
     vec4 c1 = uProj * vec4(re, 1.0);
     vec2 s0 = (c0.xy / c0.w * 0.5 + 0.5) * uRes;
     vec2 s1 = (c1.xy / c1.w * 0.5 + 0.5) * uRes;
+    float q0 = 1.0 / -ro.z, q1 = 1.0 / -re.z;
     // clip the screen-space segment to the viewport
     vec2 ds = s1 - s0;
     float fmax = 1.0;
     if (ds.x > 0.0) fmax = min(fmax, (uRes.x - 0.5 - s0.x) / ds.x); else if (ds.x < 0.0) fmax = min(fmax, (0.5 - s0.x) / ds.x);
     if (ds.y > 0.0) fmax = min(fmax, (uRes.y - 0.5 - s0.y) / ds.y); else if (ds.y < 0.0) fmax = min(fmax, (0.5 - s0.y) / ds.y);
     fmax = clamp(fmax, 0.0, 1.0);
-    float k0 = 1.0 / c0.w, k1 = 1.0 / c1.w;
-    float q0 = ro.z * k0, q1 = re.z * k1;
-    float pixLen = length(ds) * fmax;
-    float jitter = ign(gl_FragCoord.xy, uFrame);
-    float prevF = 0.0;
-    bool hit = false;
-    float hf = 0.0;
-    int nSteps = int(clamp(pixLen / 3.0, 8.0, float(${steps})));
-    for (int i = 1; i <= ${steps}; i++) {
-      if (i > nSteps) break;
-      float f = (float(i) - 1.0 + jitter) / float(nSteps);
-      f = f * f * fmax;  // denser near the origin
-      vec2 s = s0 + ds * f;
-      float rayZ = -mix(q0, q1, f) / mix(k0, k1, f);
-      float sd = texelFetch(tDepth, ivec2(s), 0).r;
-      float sceneZ = linearizeDepth(sd, uNear, uFar);
-      float dz = rayZ - sceneZ;
-      float stepZ = abs(rayZ - (-mix(q0, q1, prevF) / mix(k0, k1, prevF)));
-      float thick = max(0.06 + 0.015 * rayZ, stepZ * 1.25);
-      if (dz > 0.0 && dz < thick && sd < 1.0) {
-        // binary refinement, then a strict re-test so rays passing *behind* objects do not smear
-        float lo = prevF, hi = f;
-        float rz = rayZ, sz = sceneZ;
-        for (int b = 0; b < 6; b++) {
-          float m = 0.5 * (lo + hi);
-          vec2 sm = s0 + ds * m;
-          rz = -mix(q0, q1, m) / mix(k0, k1, m);
-          sz = linearizeDepth(texelFetch(tDepth, ivec2(sm), 0).r, uNear, uFar);
-          if (rz > sz) hi = m; else lo = m;
-        }
-        vec2 sh = s0 + ds * hi;
-        float rzh = -mix(q0, q1, hi) / mix(k0, k1, hi);
-        float szh = linearizeDepth(texelFetch(tDepth, ivec2(sh), 0).r, uNear, uFar);
-        if (abs(rzh - szh) < 0.05 + 0.02 * rzh) {
-          hf = hi;
-          hit = true;
-          break;
-        }
-      }
-      prevF = f;
-    }
-    if (hit) {
-      vec2 hs = s0 + ds * hf;
+    float dq = (q1 - q0) * fmax;
+    ds *= fmax;
+    float th = hizTrace(s0, q0, ds, dq);
+    if (th >= 0.0) {
+      vec2 hs = s0 + ds * th;
       vec2 huv = hs * uInvRes;
-      float hitZ = -mix(q0, q1, hf) / mix(k0, k1, hf);
+      float hitZ = 1.0 / max(q0 + dq * th, 1e-6);
       vec3 Hv = viewFromLinear(huv, hitZ);
       float hitDist = length(Hv - ro);
       // reject back-face hits (we went through the far side of something)
@@ -860,8 +1104,14 @@ void main() {
     }
   }
   vec3 col = ssCol;
-  if (conf < 0.999) col = mix(missRadiance(Pw, Nw, Rw, max(coneTan, 0.02)), ssCol, conf);
-  fragColor = vec4(col, mix(60.0, ssDist, conf) + 0.01);
+  float dist = ssDist;
+  if (conf < 0.999) {
+    float md;
+    vec3 m = missRadiance(Pw, Nw, Rw, rough, max(coneTan, 0.02), md);
+    col = mix(m, ssCol, conf);
+    dist = mix(md, ssDist, conf);
+  }
+  fragColor = vec4(col, dist + 0.01);
 }`;
 }
 
@@ -875,6 +1125,7 @@ uniform sampler2D tRefl;
 uniform sampler2D tGI;
 uniform sampler2D tGB;
 uniform sampler2D tMask;
+uniform sampler2D tVis;
 uniform vec2 uHalfRes;
 uniform float uReflOn;
 uniform float uReflHalf;
@@ -920,6 +1171,8 @@ void main() {
   else if (uDebug == 3) outc = refl * spec;                                     // reflections
   else if (uDebug == 4) outc = vec3(texture(tMask, gl_FragCoord.xy * uInvRes).r); // shadow mask
   else if (uDebug == 7) outc = surf ? refl : vec3(0.0);                         // raw reflection radiance
+  else if (uDebug == 8) outc = lit.rgb;                                         // local lights only (set up by the diffuse composite)
+  else if (uDebug == 9) outc = surf ? upsampleHalf(tVis, tGB, uHalfRes, gl_FragCoord.xy, z, N).rgb : vec3(1.0); // local light visibility
   fragColor = vec4(outc, 1.0);
 }`;
 
@@ -1008,3 +1261,141 @@ void main() {
   vec3 hc = clamp(h.rgb, mn, mx);
   fragColor = vec4(mix(hc, cur.rgb, uBlend), cur.a);
 }`;
+
+// ---------------------------------------------------------------------------------------------
+// Local lights: stochastic visibility (half res). Evaluates every light of the pixel's tile
+// unshadowed, then traces DF shadow rays for (a) the strongest shadow-casting light,
+// deterministically, and (b) one more light picked by weighted reservoir sampling among the
+// rest. Output = per-channel visibility ratio  sum(c_i V_i) / sum(c_i)  (Heitz et al. 2018 ratio
+// estimator); the full-res composite multiplies its exact, noise-free unshadowed sum by the
+// denoised ratio, so speculars stay sharp and only smooth visibility is filtered.
+// ---------------------------------------------------------------------------------------------
+export function lightSampleFrag(numCascades: number, steps: number, deterministicMax: boolean, contactSteps: number): string {
+  return /* glsl */ `
+#define SHADOW_STEPS 1
+#define TRACE_STEPS 1
+#define LOCAL_SHADOW_STEPS ${steps}
+${VIEW_CHUNK}
+${numCascades > 0 ? worldChunk(numCascades) : ''}
+${LIGHT_UNIFORMS}
+${LIGHT_EVAL_CHUNK}
+${BITS_CHUNK}
+${TILE_READ_CHUNK}
+uniform sampler2D tGB;
+uniform sampler2D tNormal;
+uniform sampler2D tAlbedo;
+uniform float uShadowOn;
+uniform float uWorldOn;
+uniform float uContactOn;
+uniform float uContactLen;
+uniform float uSoftness;
+out vec4 fragColor;
+
+float contactLocal(vec3 Pv, vec3 Nv, vec3 Ldv, float len, float jitter) {
+  vec3 ro = Pv + Nv * (0.004 * -Pv.z);
+  for (int i = 0; i < ${contactSteps}; i++) {
+    float t = (float(i) + jitter) / float(${contactSteps});
+    vec3 p = ro + Ldv * (t * len);
+    vec4 c = uProj * vec4(p, 1.0);
+    vec2 uv = c.xy / c.w * 0.5 + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) break;
+    float sceneZ = linDepthAt(uv);
+    float rayZ = -p.z;
+    float dz = rayZ - sceneZ;
+    if (dz > 0.0015 * rayZ && dz < 0.03 + 0.015 * rayZ) return smoothstep(0.6, 1.0, t);
+  }
+  return 1.0;
+}
+
+float lightVis(int i, vec3 P, vec3 N, vec3 Pv, vec3 Nv, float jitter) {
+  LLight Lt = lFetchLight(tLights, i);
+  float size;
+  vec3 T = lShadowTarget(Lt, P, size);
+  vec3 Lv = T - P;
+  float D = length(Lv);
+  vec3 dir = Lv / max(D, 1e-4);
+  float s = 1.0;
+#if ${numCascades} > 0
+  if (uWorldOn > 0.5) {
+    int ct = lCascade(T);
+    float vt = ct >= 0 ? uCasMin[ct].w : 2.0 * uCasMin[NUM_CASCADES - 1].w;
+    float tanA = clamp(size / max(D, 1e-3) * uSoftness, 0.01, 0.8);
+    s = lSoftShadowTo(P, N, dir, D - size - 1.5 * vt, tanA);
+  }
+#endif
+  if (uContactOn > 0.5 && s > 0.0) {
+    vec3 Ldv = normalize(dirToView(dir));
+    s = min(s, contactLocal(Pv, Nv, Ldv, min(uContactLen, max(D - size, 0.0)), jitter));
+  }
+  return s;
+}
+
+void main() {
+  ivec2 hp = ivec2(gl_FragCoord.xy);
+  vec4 g = texelFetch(tGB, hp, 0);
+  if (g.x <= 0.0 || uShadowOn < 0.5) { fragColor = vec4(1.0); return; }
+  ivec2 fp = min(hp * 2, ivec2(uRes) - 1);
+  vec2 uv = (vec2(fp) + 0.5) * uInvRes;
+  vec3 Pv = viewFromLinear(uv, g.x);
+  vec3 Nv = g.yzw;
+  vec3 P = toWorld(Pv);
+  vec3 N = normalize(dirToWorld(Nv));
+  vec3 V = normalize(uCamPos - P);
+  vec3 R = reflect(-V, N);
+  vec4 nr = texelFetch(tNormal, fp, 0);
+  float rough = dot(nr.xyz, nr.xyz) > 0.01 ? nr.a : 1.0;
+  vec4 am = texelFetch(tAlbedo, fp, 0);
+  vec3 diffC = am.rgb * (1.0 - am.a) / PI;
+  vec3 F0 = mix(vec3(0.04), am.rgb, am.a);
+  ivec2 tile = fp / ${TILE_SIZE};
+  uvec4 w0 = texelFetch(tTiles0, tile, 0);
+  uvec4 w1 = texelFetch(tTiles1, tile, 0);
+  uint seed = (uint(hp.x) * 1973u + uint(hp.y) * 9277u + uint(uFrame) * 26699u) | 1u;
+  seed = seed * 747796405u + 2891336453u;
+
+  vec3 sumC = vec3(0.0), exactC = vec3(0.0), maxC = vec3(0.0), resC = vec3(0.0);
+  float maxF = 0.0, resW = 0.0, resF = 0.0;
+  int maxI = -1, resI = -1;
+  for (int k = 0; k < ${TILE_WORDS * 4}; k++) {
+    uint bits = lTileWord(w0, w1, k);
+    for (int j = 0; j < 32; j++) {
+      if (bits == 0u) break;
+      int b = lLowestBit(bits);
+      bits &= bits - 1u;
+      int i = k * 32 + b;
+      LLight Lt = lFetchLight(tLights, i);
+      vec3 dI, sI;
+      lEval(Lt, P, N, V, R, rough, F0, true, tLTC1, tLTC2, dI, sI);
+      float sw = (Lt.flags & 4) != 0 ? lEmitterSpecWeight(rough) : 1.0;
+      vec3 c = diffC * dI * Lt.diffMul + sI * (Lt.specMul * sw);
+      float f = dot(c, vec3(0.2126, 0.7152, 0.0722));
+      if (f <= 0.0) continue;
+      sumC += c;
+      if ((Lt.flags & 1) == 0) { exactC += c; continue; }
+      seed = seed * 747796405u + 2891336453u;
+      float u = float(seed >> 8u) * (1.0 / 16777216.0);
+${deterministicMax ? `      if (f > maxF) {
+        if (maxI >= 0) { resW += maxF; if (u * resW < maxF) { resI = maxI; resC = maxC; resF = maxF; } }
+        maxF = f; maxI = i; maxC = c;
+      } else {
+        resW += f; if (u * resW < f) { resI = i; resC = c; resF = f; }
+      }` : `      resW += f; if (u * resW < f) { resI = i; resC = c; resF = f; }`}
+    }
+  }
+  float total = dot(sumC, vec3(0.2126, 0.7152, 0.0722));
+  if (total <= 1e-7) { fragColor = vec4(1.0); return; }
+  float jitter = ign(gl_FragCoord.xy, uFrame);
+  vec3 num = exactC;
+  if (maxI >= 0) num += maxC * lightVis(maxI, P, N, Pv, Nv, jitter);
+  // skip the stochastic ray when the remainder is negligible (it would only add noise)
+  if (resI >= 0) {
+    if (resW > 0.01 * total) num += resC * (resW / resF) * lightVis(resI, P, N, Pv, Nv, jitter);
+    else num += resC * (resW / resF);
+  }
+  vec3 ratio = num / max(sumC, vec3(1e-7));
+  // channels with (almost) no energy take the luminance ratio
+  float lr = dot(num, vec3(0.2126, 0.7152, 0.0722)) / total;
+  ratio = mix(vec3(lr), ratio, step(vec3(1e-4 * total), sumC));
+  fragColor = vec4(clamp(ratio, 0.0, 1.0), 1.0);
+}`;
+}
