@@ -10,6 +10,7 @@ import {
 import type { Material, Scene } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+import { buildSkyline } from './backdrop';
 
 /** Car models looked for in public/showcase (car_<name>.glb). */
 export const CAR_NAMES = ['hatch', 'ev', 'apex', 'vandal', 'pocket'];
@@ -234,6 +235,8 @@ export async function buildWorld(scene: Scene, onProgress?: (msg: string) => voi
     solid(new CylinderGeometry(0.03, 0.03, 2.2, 8), darkMetal, px, 1.1, pz);
     const bar = add(new Mesh(new BoxGeometry(0.08, 1.5, 0.08), barMat), px, 1.9, pz); bar.rotation.y = ry;
   }
+
+  buildSkyline(scene);
 
   // ---- cars --------------------------------------------------------------------------------------
   onProgress?.('loading cars');
