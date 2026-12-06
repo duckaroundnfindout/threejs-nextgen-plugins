@@ -3,15 +3,20 @@
  * demo page. Load the library once, then stamp out painted instances.
  *
  * Model space: wheels on y = 0, nose towards +X. Pass `forward: 'z'` for a root whose nose is +Z.
- * Material names (CarPaint, CarRubber, CarRim, CarChrome, CarTrim, CarGlass, …) are kept so
- * `patina.upgrade()` can address them.
+ * Material names (CarPaint, CarRubber, CarRim, CarChrome, CarTrim, CarGlass, CarInterior, …) are
+ * kept so `patina.upgrade()` can address them.
+ *
+ * Each GLB holds two levels of detail: LOD0 (<= 150k triangles: body, glass, lights, trim, a dark
+ * interior, wheels `<name>_wheel_FL/FR/RL/RR`, calipers) and LOD1 (<= 15k: sibling nodes suffixed
+ * `_lod1`, one merged shell plus four wheels). By default an instance switches between them by
+ * camera distance (three `LOD`); `lod: false` keeps LOD0 only.
  */
-import { BufferGeometry, Color, Float32BufferAttribute, Group, Matrix4, Mesh, MeshPhysicalMaterial, MeshStandardMaterial, Vector3 } from 'three';
+import { BufferGeometry, Color, Float32BufferAttribute, Group, LOD, Matrix4, Mesh, MeshPhysicalMaterial, MeshStandardMaterial, Vector3 } from 'three';
 import type { Material, Object3D } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 
-export const CAR_NAMES = ['hatch', 'ev', 'jdm'];
+export const CAR_NAMES = ['hatch', 'ev', 'jdm', 'super', 'muscle', 'truck'];
 
 export interface CarPaint { color: number; metalness: number; roughness: number; glow: number }
 export const CAR_PAINTS: CarPaint[] = [
@@ -36,13 +41,18 @@ export interface CarOptions {
   lights?: boolean;
   /** Which local axis the nose points along. Default 'x'. */
   forward?: 'x' | 'z';
+  /** Switch to the low-detail `_lod1` meshes beyond `lodDistance`. Default true. */
+  lod?: boolean;
+  /** Camera distance (m) at which LOD1 takes over. Default 28. */
+  lodDistance?: number;
 }
 
 export interface Car {
   root: Group;
   model: string;
-  /** High-poly body meshes. */
+  /** Body meshes of the full-detail level (LOD0). */
   bodyMeshes: Mesh[];
+  /** LOD0 wheels (origin at the wheel centre). `roll()` also turns the LOD1 wheels. */
   wheels: Object3D[];
   wheelRadius: number;
   paint: MeshPhysicalMaterial;
@@ -64,9 +74,14 @@ export interface CarLibrary {
   make(model: string | number, options?: CarOptions): Car;
 }
 
+const isLod1 = (o: Object3D | null): boolean => {
+  for (let p = o; p; p = p.parent) if (p.name.endsWith('_lod1')) return true;
+  return false;
+};
+
 /**
- * A few-thousand-triangle stand-in for a ~900k-triangle car: a column per 8 cm cell from the lowest
- * to the highest vertex. Lumina voxelises this instead of the render mesh (`luminaProxyGeometry`),
+ * A few-thousand-triangle stand-in for the car: a column per 8 cm cell from the lowest to the
+ * highest LOD0 vertex. Lumina voxelises this instead of the render mesh (`luminaProxyGeometry`),
  * which keeps its volume build fast. Returned in the space of `body`.
  */
 function buildProxy(root: Group, body: Mesh): BufferGeometry {
@@ -78,7 +93,7 @@ function buildProxy(root: Group, body: Mesh): BufferGeometry {
   const key = (i: number, k: number) => (i + 512) * 1024 + (k + 512);
   root.traverse((o) => {
     const mesh = o as Mesh;
-    if (!mesh.isMesh) return;
+    if (!mesh.isMesh || isLod1(mesh)) return;
     m.multiplyMatrices(inv, mesh.matrixWorld);
     const pos = mesh.geometry.getAttribute('position');
     for (let n = 0; n < pos.count; n++) {
@@ -120,11 +135,18 @@ export async function loadCars(names: string[] = CAR_NAMES, base = './showcase/'
   if (!available.length) throw new Error('no car models found in ' + base);
   const models = new Map<string, Group>(available);
   const have = available.map((e) => e[0]);
+  // Lumina proxies, built from LOD0 only: one in the space of the LOD0 body and one in the space of
+  // the LOD1 shell (whichever level is visible carries it).
   const proxies = new Map<string, BufferGeometry>();
+  const proxies1 = new Map<string, BufferGeometry>();
   for (const [n, root] of available) {
-    let body: Mesh | null = null;
-    root.traverse((o) => { if (!body && (o as Mesh).isMesh && o.name.includes('body')) body = o as Mesh; });
+    let body: Mesh | null = null, body1: Mesh | null = null;
+    root.traverse((o) => {
+      if (!(o as Mesh).isMesh || !o.name.includes('body')) return;
+      if (isLod1(o)) { if (!body1) body1 = o as Mesh; } else if (!body) body = o as Mesh;
+    });
     if (body) proxies.set(n, buildProxy(root, body));
+    if (body1) proxies1.set(n, buildProxy(root, body1));
   }
 
   const make = (model: string | number, o: CarOptions = {}): Car => {
@@ -138,10 +160,17 @@ export async function loadCars(names: string[] = CAR_NAMES, base = './showcase/'
     const mats = new Map<Material, Material>();
     const bodyMeshes: Mesh[] = [];
     const wheels: Object3D[] = [];
+    const wheels1: Object3D[] = [];
+    const lod1: Object3D[] = [];
+    let body1: Mesh | null = null;
     const hide: Object3D[] = [];
     let wheelRadius = 0.33;
     inner.traverse((obj) => {
-      if (/_wheel_/.test(obj.name)) { wheels.push(obj); wheelRadius = obj.position.y || wheelRadius; }
+      const low = isLod1(obj);
+      if (obj.name.endsWith('_lod1')) lod1.push(obj);
+      if (/_wheel_(FL|FR|RL|RR)/.test(obj.name)) {
+        if (low) wheels1.push(obj); else { wheels.push(obj); wheelRadius = obj.position.y || wheelRadius; }
+      }
       const m = obj as Mesh;
       if (!m.isMesh) return;
       m.castShadow = m.receiveShadow = true;
@@ -163,6 +192,13 @@ export async function loadCars(names: string[] = CAR_NAMES, base = './showcase/'
       }
       m.material = mat;
       if (src.name === 'CarUnderglow' && !o.underglow) hide.push(m);
+      if (low) {
+        // LOD1 shell carries its own copy of the (LOD0-built) proxy; everything else stays out of Lumina
+        if (!body1 && m.name.includes('body') && proxies1.has(name)) { body1 = m; m.userData.luminaProxyGeometry = proxies1.get(name); }
+        else m.userData.luminaIgnore = true;
+        m.userData.luminaLight = false;
+        return;
+      }
       if (m.name.includes('body')) bodyMeshes.push(m);
       // Lumina: one coarse proxy on the first body mesh stands in for the whole car; lamps and
       // underglow stay so they still emit.
@@ -174,13 +210,33 @@ export async function loadCars(names: string[] = CAR_NAMES, base = './showcase/'
     });
     for (const h of hide) h.removeFromParent();
     if (!o.underglow) underglow = null;
+    // Levels of detail: LOD0 nodes under level 0, `_lod1` nodes under level 1 of a three LOD at the
+    // car origin (all node transforms are relative to the car root, so re-parenting keeps them).
+    const carNode = wheels[0]?.parent ?? inner;
+    if (o.lod === false || !lod1.length) {
+      for (const l of lod1) l.removeFromParent();
+      wheels1.length = 0;
+      body1 = null;
+    } else {
+      const lod = new LOD();
+      lod.name = `car_${name}_lod`;
+      const l0 = new Group(), l1 = new Group();
+      l0.name = 'lod0'; l1.name = 'lod1';
+      for (const c of [...carNode.children]) (lod1.includes(c) ? l1 : l0).add(c);
+      lod.addLevel(l0, 0);
+      lod.addLevel(l1, o.lodDistance ?? 28);
+      carNode.add(lod);
+    }
     let root = inner;
     if (o.forward === 'z') { root = new Group(); inner.rotation.y = -Math.PI / 2; root.add(inner); }
     root.name = `car_${name}`;
-    const roll = (d: number) => { for (const w of wheels) w.rotation.z -= d / wheelRadius; };
+    const roll = (d: number) => {
+      for (const w of wheels) w.rotation.z -= d / wheelRadius;
+      for (const w of wheels1) w.rotation.z -= d / wheelRadius;
+    };
     const markMoving = () => inner.traverse((obj) => {
       if (!(obj as Mesh).isMesh) return;
-      if (obj === bodyMeshes[0]) obj.userData.luminaDynamic = true; else obj.userData.luminaIgnore = true;
+      if (obj === bodyMeshes[0] || obj === body1) obj.userData.luminaDynamic = true; else obj.userData.luminaIgnore = true;
     });
     return { root, model: name, bodyMeshes, wheels, wheelRadius, paint, emissive, underglow, roll, markMoving };
   };

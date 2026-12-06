@@ -98,7 +98,7 @@ def build_shell(name, F, bbox, h, coll, h0=0.09, curv=0.05, cutters=(), solver='
             m.material_mode = 'TRANSFER'
         except Exception:
             pass
-        tmp = bl.coll('_cutters_tmp')
+        tmp = bl.clear_coll('_cutters_tmp')
         for k in objs:
             for cc in list(k.users_collection):
                 cc.objects.unlink(k)
@@ -113,6 +113,7 @@ def build_shell(name, F, bbox, h, coll, h0=0.09, curv=0.05, cutters=(), solver='
             bpy.data.objects.remove(k, do_unlink=True)
             bpy.data.meshes.remove(me)
     t2 = time.time()
+    drop_material(o, 'CarHole')
     if floor_z is not None:
         drop_floor(o, floor_z)
     bl.set_normals_from_field(o, F, min_dot=0.2)
@@ -130,3 +131,21 @@ def drop_floor(o, z_max):
     bmesh.ops.delete(bm, geom=kill, context='FACES')
     bm.to_mesh(o.data)
     bm.free()
+
+
+def drop_material(o, mat_name):
+    """Delete faces carrying a build-time marker material (e.g. window-cutter floors)."""
+    import bmesh
+    from .bl import base
+    idx = [i for i, m in enumerate(o.data.materials) if m and base(m.name) == mat_name]
+    if not idx:
+        return 0
+    bm = bmesh.new()
+    bm.from_mesh(o.data)
+    kill = [f for f in bm.faces if f.material_index in idx]
+    bmesh.ops.delete(bm, geom=kill, context='FACES')
+    bm.to_mesh(o.data)
+    bm.free()
+    for i in sorted(idx, reverse=True):
+        o.data.materials.pop(index=i)
+    return len(kill)

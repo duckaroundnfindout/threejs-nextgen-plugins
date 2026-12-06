@@ -351,9 +351,12 @@ LIGHT_MATS = {'CarHeadlight', 'CarDRL', 'CarTaillight', 'CarIndicator', 'CarLamp
 
 
 def group_of(o):
-    names = {m.name for m in o.data.materials if m}
+    from .bl import base
+    names = {base(m.name) for m in o.data.materials if m}
     if 'CarGlass' in names:
         return 'glass'
+    if names == {'CarInterior'}:
+        return 'interior'
     if names & LIGHT_MATS:
         return 'lights'
     if names <= {'CarPaint', 'CarPaintAccent'}:
@@ -404,12 +407,127 @@ def build_car(mod, export=True, h=0.0125, log=None):
         cl = Wh.build_caliper(f'{name}_caliper_{k}', spec, coll, side=s, front=k[0] == 'F')
         cl.location = (x, y, spec.R)
         calipers[k] = cl
+    from . import cabin, lod
+    if hasattr(mod, 'CABIN'):
+        objs += cabin.build_cabin(F, coll, name, mod.CABIN, getattr(mod, 'DLO_FRAME', None))
+    if hasattr(mod, 'WS_FRAME') and getattr(mod, 'WIPERS', True) is not None:
+        objs += cabin.build_wipers(F, coll, name, mod.WS_FRAME, **(getattr(mod, 'WIPERS', None) or {}))
     groups = {}
     for o in objs:
         groups.setdefault(group_of(o), []).append(o)
-    E.assemble(name, coll, body, wheels, calipers, groups)
+    out = E.assemble(name, coll, body, wheels, calipers, groups)
     log['build_s'] = time.time() - t0
+    lod.optimize(name, out['root'], coll, getattr(mod, 'BUDGET0', None), getattr(mod, 'BUDGET1', None), log=log)
+    log['lod_s'] = time.time() - t0 - log['build_s']
     if export:
         path, size = E.export_glb(name)
         log['glb'] = E.validate(path, name)
     return log
+
+
+# --------------------------------------------------------------------------------- outline helpers
+def inset(poly, d):
+    """Offset a closed polygon inwards by ~d (vertex bisector offset; fine for gently convex outlines)."""
+    P_ = np.asarray(poly, float)
+    if _poly_area(P_) < 0:
+        P_ = P_[::-1]
+        flip = True
+    else:
+        flip = False
+    a = P_ - np.roll(P_, 1, 0)
+    b = np.roll(P_, -1, 0) - P_
+    na = np.stack([-a[:, 1], a[:, 0]], 1) / np.linalg.norm(a, axis=1, keepdims=True)
+    nb = np.stack([-b[:, 1], b[:, 0]], 1) / np.linalg.norm(b, axis=1, keepdims=True)
+    n = na + nb
+    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-9)
+    c = np.maximum((n * na).sum(1), 0.35)
+    out = P_ + n * (d / c)[:, None]
+    return out[::-1] if flip else out
+
+
+def clip_x(poly, lo=-1e9, hi=1e9):
+    """Sutherland-Hodgman clip of a closed (x, z) polygon to lo <= x <= hi."""
+    def clip(pts, keep, edge):
+        out = []
+        for i in range(len(pts)):
+            p, q = pts[i - 1], pts[i]
+            kp, kq = keep(p), keep(q)
+            if kq:
+                if not kp:
+                    t = (edge - p[0]) / (q[0] - p[0])
+                    out.append((edge, p[1] + t * (q[1] - p[1])))
+                out.append(tuple(q))
+            elif kp:
+                t = (edge - p[0]) / (q[0] - p[0])
+                out.append((edge, p[1] + t * (q[1] - p[1])))
+        return out
+    pts = [tuple(p) for p in poly]
+    pts = clip(pts, lambda p: p[0] >= lo, lo)
+    pts = clip(pts, lambda p: p[0] <= hi, hi)
+    return np.array(pts)
+
+
+def panes_split(frame, pillars, gap=0.016, w=0.07):
+    """Glass panes for a DLO frame: inset by `gap` and split at the given pillar x positions."""
+    g = inset(frame, gap)
+    edges = [-1e9] + sorted(pillars) + [1e9]
+    out = []
+    for a, b in zip(edges[:-1], edges[1:]):
+        lo = a + w / 2 if a > -1e8 else a
+        hi = b - w / 2 if b < 1e8 else b
+        p = clip_x(g, lo, hi)
+        if len(p) >= 3 and abs(_poly_area(p)) > 1e-3:
+            out.append(p)
+    return out
+
+
+def bumper_bar(F, coll, name, z, x_end, prof, front=True, mat='CarChrome', standoff=0.0, n=90):
+    """Sweep a profile around the nose (or tail) at height z, from flank to flank (x_end)."""
+    from .surf import WrapChart
+    wch = WrapChart(F, z, 1.3 if front else -1.3, front=front)
+    s_end = float(wch.s_of_x(x_end))
+    ss = np.linspace(0, s_end, n)
+    S, _, _ = raycast(F, wch, np.stack([ss, np.full_like(ss, z)], 1))
+    _, D = wch.rays(np.stack([ss, np.full_like(ss, z)], 1))
+    S = S - D * standoff
+    Sm = S[::-1].copy()
+    Sm[:, 1] *= -1
+    path = np.vstack([Sm[:-1], S])
+    V, Fc = P.sweep(path, prof, up=(0, 0, 1))
+    return solid(name, V, Fc, coll, mat, angle=40)
+
+
+def round_lamp(F, chart, uv, axis, r, coll, name, lens='CarHeadlight', bezel='CarChrome', depth=0.02):
+    """Round sealed-beam style lamp: projector + chrome bezel, recessed `depth` into the surface."""
+    S, D, N = P.chart_curve(F, chart, [uv], depth=depth)
+    ax = np.asarray(axis, float)
+    ax /= np.linalg.norm(ax)
+    objs = []
+    for i, (V, Fc, m) in enumerate(P.projector(S[0], ax, r=r * 0.78, length=0.03, lens_mat=lens)):
+        objs.append(P.mesh(f'{name}_u{i}', V, Fc, coll, m))
+    Vb, Fb = P.lathe([(r * 0.80, 0.006), (r * 1.0, 0.002), (r * 1.12, -0.010), (r * 1.2, -0.03)], 40, 'x')
+    Vb = Vb @ P._rot_x_to(ax).T + S[0]
+    objs.append(P.mesh(f'{name}_bezel', Vb, Fb, coll, bezel))
+    return objs
+
+
+def std_glazing(F, coll, car, dlo_frame, pillars, ws_frame, rg_frame=None, rg_chart=None, gap=0.016):
+    """Side DLOs (split at `pillars`), windscreen and optional rear glass. Returns (cuts, objs)."""
+    from .parts import glazing
+    from .surf import top_chart
+    cuts, objs = [], []
+    panes = panes_split(dlo_frame, pillars, gap)
+    for s in (1, -1):
+        c, o = glazing(f'{car}_dlo_{tag(s)}', F, side_chart(s), dlo_frame, panes, coll)
+        cuts.append(c)
+        objs += o
+    ws = sym(ws_frame)
+    c, o = glazing(f'{car}_ws', F, top_chart(), ws, [inset(ws, gap)], coll, frame_depth=0.006)
+    cuts.append(c)
+    objs += o
+    if rg_frame is not None:
+        rg = sym(rg_frame) if rg_chart is None else sym(rg_frame, 0)
+        c, o = glazing(f'{car}_rg', F, rg_chart or top_chart(), rg, [inset(rg, gap)], coll, frame_depth=0.006)
+        cuts.append(c)
+        objs += o
+    return cuts, objs

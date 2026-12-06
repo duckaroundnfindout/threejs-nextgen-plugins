@@ -16,6 +16,8 @@ export interface HordeExports extends WasmBaseExports {
   crowd_arch_lods(h: number, a: number, n: number, d0: number, d1: number, d2: number): void;
   crowd_alloc(h: number): void;
   crowd_out(h: number): number;
+  /** Previous-frame instance records (same layout/order as crowd_out), for motion vectors. */
+  crowd_prev_out(h: number): number;
   crowd_counts(h: number): number;
   crowd_region(h: number, a: number, l: number): number;
   crowd_spawn(h: number, a: number, x: number, y: number, z: number, yaw: number, scale: number, tint: number, radius: number, speed: number): number;

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["packages/strata/crate", "packages/lumina/crate", "packages/atmos/crate", "packages/horde/crate", "packages/patina/crate"]
+members = ["packages/strata/crate", "packages/lumina/crate", "packages/atmos/crate", "packages/horde/crate", "packages/patina/crate", "packages/verdant/crate"]
 
 [profile.release]
 opt-level = 3

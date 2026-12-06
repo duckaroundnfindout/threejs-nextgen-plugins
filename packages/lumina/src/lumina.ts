@@ -24,6 +24,7 @@ import { RectAreaLightTexturesLib } from 'three/addons/lights/RectAreaLightTextu
 import { FullscreenPass, type Effect, type FrameContext, type NextGenPipeline } from '@threejs-nextgen/core';
 import {
   DIFFUSE_COMPOSITE_FRAG,
+  OCC_PASS_FRAG,
   FINAL_COMPOSITE_FRAG,
   GB_DOWN_FRAG,
   HIZ_BUILD_FRAG,
@@ -45,8 +46,10 @@ import { extractScene, updateProxies, type DynamicProxy } from './scene-extract'
 import { LuminaVolume } from './volume';
 import { LuminaLights } from './lights';
 import { TILE_CULL_FRAG, TILE_SIZE } from './lights-glsl';
+import { LuminaOccluders } from './occluders';
+import { OCC_CULL_FRAG, OCC_TILE, OCC_TILE_TARGETS } from './occluders-glsl';
 
-export type QualityTier = 'low' | 'medium' | 'high' | 'ultra';
+export type QualityTier = 'potato' | 'low' | 'medium' | 'high' | 'ultra';
 export type DebugView = 'none' | 'ao' | 'gi' | 'reflections' | 'shadows' | 'df' | 'radiance' | 'reflectionRaw' | 'lights' | 'lightShadows';
 
 interface TierSettings {
@@ -64,13 +67,27 @@ interface TierSettings {
   lightSteps: number;
   lightDetMax: boolean;
   lightContact: number;
+  /** sun shadow mask at half resolution (bilinear in the material) */
+  maskHalf?: boolean;
+  /** reflections from the environment probe only (no hi-Z / DF tracing, no temporal pass) */
+  reflProbeOnly?: boolean;
+  /** stochastic DF shadows for local lights (off: analytic occluder shadows only) */
+  lightShadows?: boolean;
+  /** GI a-trous passes (default 2) */
+  spatial?: number;
+  /** max steps of the SSGI world-space ray (default 32) */
+  giTraceSteps?: number;
 }
 
 export const QUALITY_TIERS: Record<QualityTier, TierSettings> = {
-  low: { cascades: 2, resolution: 64, rays: 2, interval: 16, slices: 1, steps: 6, shadowSteps: 24, contactSteps: 8, reflSteps: 32, reflHalf: true, lightSteps: 16, lightDetMax: false, lightContact: 0 },
-  medium: { cascades: 3, resolution: 64, rays: 3, interval: 8, slices: 2, steps: 8, shadowSteps: 32, contactSteps: 12, reflSteps: 40, reflHalf: true, lightSteps: 20, lightDetMax: true, lightContact: 0 },
-  high: { cascades: 3, resolution: 128, rays: 6, interval: 8, slices: 2, steps: 10, shadowSteps: 48, contactSteps: 16, reflSteps: 56, reflHalf: false, lightSteps: 28, lightDetMax: true, lightContact: 8 },
-  ultra: { cascades: 4, resolution: 128, rays: 8, interval: 8, slices: 3, steps: 14, shadowSteps: 64, contactSteps: 24, reflSteps: 80, reflHalf: false, lightSteps: 40, lightDetMax: true, lightContact: 12 },
+  potato: {
+    cascades: 2, resolution: 64, rays: 1, interval: 32, slices: 1, steps: 4, shadowSteps: 16, contactSteps: 4, reflSteps: 0, reflHalf: true,
+    lightSteps: 12, lightDetMax: false, lightContact: 0, maskHalf: true, reflProbeOnly: true, lightShadows: false, spatial: 1, giTraceSteps: 14,
+  },
+  low: { cascades: 2, resolution: 64, rays: 2, interval: 16, slices: 1, steps: 6, shadowSteps: 24, contactSteps: 8, reflSteps: 32, reflHalf: true, lightSteps: 16, lightDetMax: false, lightContact: 6 },
+  medium: { cascades: 3, resolution: 64, rays: 3, interval: 8, slices: 2, steps: 8, shadowSteps: 32, contactSteps: 12, reflSteps: 40, reflHalf: true, lightSteps: 20, lightDetMax: true, lightContact: 8 },
+  high: { cascades: 3, resolution: 128, rays: 6, interval: 8, slices: 2, steps: 10, shadowSteps: 48, contactSteps: 16, reflSteps: 56, reflHalf: false, lightSteps: 28, lightDetMax: true, lightContact: 12 },
+  ultra: { cascades: 4, resolution: 128, rays: 8, interval: 8, slices: 3, steps: 14, shadowSteps: 64, contactSteps: 24, reflSteps: 80, reflHalf: false, lightSteps: 40, lightDetMax: true, lightContact: 16 },
 };
 
 const DEBUG_ID: Record<DebugView, number> = { none: 0, ao: 1, gi: 2, reflections: 3, shadows: 4, df: 5, radiance: 6, reflectionRaw: 7, lights: 8, lightShadows: 9 };
@@ -94,6 +111,8 @@ export interface LuminaStats {
   queuedJobs: number;
   triangles: number;
   proxies: number;
+  /** dynamic occluders in the GPU table this frame */
+  occluders: number;
   /** local lights: registered/active, packed into the GPU table, adopted three lights, emitter lights */
   lights: { total: number; packed: number; adopted: number; emitters: number };
 }
@@ -135,6 +154,20 @@ export class Lumina implements Effect {
   };
   /** Many local lights (see lights.ts / README "Local lights"). */
   readonly lights = new LuminaLights();
+  /**
+   * Analytic dynamic occluders (capsules / spheres / boxes): contact AO + soft sun and local-light
+   * shadows for characters, crowds and cars. See occluders.ts / README "Dynamic occluders".
+   * `proxyAO`: also give the `luminaDynamic` proxies (already in the DF) analytic contact AO.
+   */
+  readonly occluders = new LuminaOccluders();
+  proxyAO = true;
+  /**
+   * Temporal filtering. `useVelocity`: reproject moving objects with `ctx.velocityTexture` when the
+   * pipeline provides it. `requestVelocity`: ask the pipeline to build it (costs a velocity pass;
+   * off by default, Lens usually requests it anyway). `rejection`: variance-guided history restart
+   * (stale history after moving shadows / reflections is dropped instead of fading out slowly).
+   */
+  readonly temporal = { useVelocity: true, requestVelocity: false, rejection: true };
   readonly softShadows = { enabled: true, softness: 1.2, normalBias: 1.0, startBias: 1.5 };
   readonly contactShadows = { enabled: true, length: 0.35 };
   readonly radianceVolume = { enabled: true, bounce: 1, emissive: 1 };
@@ -147,7 +180,7 @@ export class Lumina implements Effect {
   readonly emissiveGroups = new Float32Array(16).fill(1);
   debugView: DebugView = 'none';
   sun: DirectionalLight | Light | null;
-  readonly stats: LuminaStats = { gpu: {}, volumeReady: false, cascadesValid: 0, workerMs: 0, uploadMs: 0, queuedJobs: 0, triangles: 0, proxies: 0, lights: this.lights.stats };
+  readonly stats: LuminaStats = { gpu: {}, volumeReady: false, cascadesValid: 0, workerMs: 0, uploadMs: 0, queuedJobs: 0, triangles: 0, proxies: 0, occluders: 0, lights: this.lights.stats };
 
   // ---- internals ----------------------------------------------------------------------------
   private readonly pipeline: NextGenPipeline;
@@ -173,6 +206,8 @@ export class Lumina implements Effect {
     mask: WebGLRenderTarget; gb: WebGLRenderTarget[]; giRaw: WebGLRenderTarget; giHist: WebGLRenderTarget[];
     giTmp: WebGLRenderTarget; giOut: WebGLRenderTarget; lit: WebGLRenderTarget[]; refl: WebGLRenderTarget;
     reflHist: WebGLRenderTarget[];
+    occTiles: WebGLRenderTarget;
+    occOut: WebGLRenderTarget;
     tiles: WebGLRenderTarget; visRaw: WebGLRenderTarget; visHist: WebGLRenderTarget[]; visOut: WebGLRenderTarget;
     hizA: WebGLRenderTarget; hizB: WebGLRenderTarget;
   } | null = null;
@@ -194,6 +229,12 @@ export class Lumina implements Effect {
   private readonly tmpV = new Vector3();
   private readonly tmpV2 = new Vector3();
   private maskActive = false;
+  private readonly halfResV = new Vector2();
+  /** environment-probe uniforms, shared (same objects) by the reflection and final passes */
+  private readonly envU: Record<string, IUniform> = {
+    tEnv: { value: null }, uEnvOn: { value: 0 }, uEnvMaxLod: { value: 0 }, uEnvFlip: { value: 1 }, uEnvIntensity: { value: 1 },
+    uProbePos: { value: new Vector3() },
+  };
 
   static async create(pipeline: NextGenPipeline, options: LuminaOptions = {}): Promise<Lumina> {
     const l = new Lumina(pipeline, options);
@@ -260,6 +301,15 @@ export class Lumina implements Effect {
       tLTC2: { value: null },
       uLightsInject: { value: 0 },
       uLightIntensity: { value: 1 },
+      tOcc: { value: this.occluders.texture },
+      uOccCount: { value: 0 },
+      uOccMask: { value: 0 },
+      tOccT0: { value: null }, tOccT1: { value: null }, tOccT2: { value: null }, tOccT3: { value: null },
+      uOccAODist: { value: 1 },
+      uOccAOIntensity: { value: 1 },
+      uOccSunLen: { value: 6 },
+      uOccLightLen: { value: 3 },
+      uOccSoftness: { value: 1 },
     };
     RectAreaLightTexturesLib.init();
     const ltc = RectAreaLightTexturesLib as unknown as { LTC_HALF_1: Texture; LTC_HALF_2: Texture };
@@ -297,6 +347,7 @@ export class Lumina implements Effect {
     if (q === this._quality) return;
     this._quality = q;
     this.tier = QUALITY_TIERS[q];
+    this.profiler.reset();
     this.disposePasses();
     this.volume?.dispose();
     this.createVolume();
@@ -307,6 +358,10 @@ export class Lumina implements Effect {
     if (this.scene) this.setScene(this.scene);
     this.resetHistory = true;
     if (this.width > 0) this.setSize(this.width, this.height);
+  }
+
+  get needsVelocity(): boolean {
+    return this._enabled && this.temporal.requestVelocity;
   }
 
   get needsDepthPrepass(): boolean {
@@ -368,28 +423,33 @@ export class Lumina implements Effect {
       h.textures[1].format = RedFormat;
     }
     this.targets = {
-      mask: rt(width, height, { format: RedFormat, type: UnsignedByteType, filter: LinearFilter }),
+      mask: this.tier.maskHalf ? rt(hw, hh, { format: RedFormat, type: UnsignedByteType, filter: LinearFilter })
+        : rt(width, height, { format: RedFormat, type: UnsignedByteType, filter: LinearFilter }),
       gb: [rt(hw, hh, { type: FloatType }), rt(hw, hh, { type: FloatType })],
       giRaw: rt(hw, hh),
       giHist,
       giTmp: rt(hw, hh),
       giOut: rt(hw, hh),
       lit: [rt(width, height, { mips: true, filter: LinearFilter }), rt(width, height, { mips: true, filter: LinearFilter })],
-      refl: this.tier.reflHalf ? rt(hw, hh) : rt(width, height),
-      reflHist: this.tier.reflHalf
+      refl: this.tier.reflProbeOnly ? rt(1, 1) : this.tier.reflHalf ? rt(hw, hh) : rt(width, height),
+      reflHist: this.tier.reflProbeOnly ? [rt(1, 1), rt(1, 1)] : this.tier.reflHalf
         ? [rt(hw, hh, { filter: LinearFilter }), rt(hw, hh, { filter: LinearFilter })]
         : [rt(width, height, { filter: LinearFilter }), rt(width, height, { filter: LinearFilter })],
       tiles: rt(Math.ceil(width / TILE_SIZE), Math.ceil(height / TILE_SIZE), { type: UnsignedIntType, format: RGBAIntegerFormat, count: 2 }),
+      occTiles: rt(Math.ceil(width / OCC_TILE), Math.ceil(height / OCC_TILE), { type: UnsignedIntType, format: RGBAIntegerFormat, count: OCC_TILE_TARGETS }),
+      occOut: rt(hw, hh, { type: UnsignedByteType }),
       visRaw: rt(hw, hh),
       visHist: [rt(hw, hh, { count: 2 }), rt(hw, hh, { count: 2 })],
       visOut: rt(hw, hh),
       ...this.makeHiZ(width, height),
     };
     for (const h of this.targets.visHist) h.textures[1].format = RedFormat;
-    for (const t of this.targets.tiles.textures) (t as unknown as { internalFormat: string }).internalFormat = 'RGBA32UI';
+    for (const t of [...this.targets.tiles.textures, ...this.targets.occTiles.textures]) (t as unknown as { internalFormat: string }).internalFormat = 'RGBA32UI';
     // allocate now: passes sample these even on frames where the lights path is off
     const r = this.pipeline.renderer;
-    for (const t of [this.targets.tiles, this.targets.visOut, this.targets.hizA, this.targets.hizB]) r.initRenderTarget(t);
+    for (const t of [this.targets.tiles, this.targets.occTiles, this.targets.visOut, this.targets.hizA, this.targets.hizB]) r.initRenderTarget(t);
+    const ot = this.targets.occTiles.textures;
+    this.worldU.tOccT0.value = ot[0]; this.worldU.tOccT1.value = ot[1]; this.worldU.tOccT2.value = ot[2]; this.worldU.tOccT3.value = ot[3];
     this.resetHistory = true;
     this.materialUniforms.luminaMaskInvRes.value.set(1 / width, 1 / height);
   }
@@ -401,6 +461,7 @@ export class Lumina implements Effect {
     if (!this.scene && ctx.scene) this.setScene(ctx.scene);
     this.syncView(ctx);
     this.lights.beginFrame();
+    this.occluders.beginFrame();
     this.gatherSceneLights(ctx.scene);
     this.resolveSun(ctx);
     this.resolveSky(ctx);
@@ -425,6 +486,10 @@ export class Lumina implements Effect {
     if (this.volume) {
       this.volume.update(renderer, ctx.cameraPosition);
       wu.uNumProxies.value = updateProxies(this.dynamics, wu.uProxyMat.value as Matrix4[], wu.uProxyExt.value as Vector4[], MAX_PROXIES);
+      if (this.proxyAO && this.occluders.enabled) {
+        const pm = wu.uProxyMat.value as Matrix4[], pe = wu.uProxyExt.value as Vector4[];
+        for (let i = 0; i < (wu.uNumProxies.value as number); i++) this.occluders.stageProxy(pm[i], pe[i]);
+      }
       if (volumeOn) {
         this.profiler.begin('volume');
         this.volume.updateRadiance(renderer, ctx.frame, {});
@@ -439,10 +504,30 @@ export class Lumina implements Effect {
     }
     this.stats.proxies = wu.uNumProxies.value as number;
 
+    // dynamic occluders: frustum cull + importance cut + table upload, then tile culling
+    const O = this.occluders;
+    const nOcc = O.pack(ctx.viewProjection, ctx.cameraPosition, this.sunDirW);
+    const occMask = nOcc > 0 ? (O.ao.enabled ? 1 : 0) | (O.shadows.sun && this.sunAvailable ? 2 : 0) | (O.shadows.lights && this.lights.enabled ? 4 : 0) : 0;
+    wu.uOccCount.value = occMask ? nOcc : 0;
+    wu.uOccMask.value = occMask;
+    wu.uOccAODist.value = O.ao.distance;
+    wu.uOccAOIntensity.value = O.ao.intensity;
+    wu.uOccSunLen.value = O.shadows.sunLength;
+    wu.uOccLightLen.value = O.shadows.lightLength;
+    wu.uOccSoftness.value = O.shadows.softness;
+    this.stats.occluders = occMask ? nOcc : 0;
+    if (occMask) {
+      const oc = this.getPass('occCull', () => OCC_CULL_FRAG, {});
+      this.viewU.tDepth.value = ctx.depthTexture;
+      this.profiler.begin('occluders');
+      oc.render(renderer, this.targets!.occTiles);
+      this.profiler.end();
+    }
+
     // shadow mask
     const dfShadows = this.softShadows.enabled && this.sunAvailable && !!this.volume?.stats.ready;
     const contact = this.contactShadows.enabled && this.sunAvailable;
-    this.maskActive = dfShadows || contact;
+    this.maskActive = dfShadows || contact || (occMask & 2) !== 0;
     if (this.maskActive && ctx.depthIsCurrent) {
       const pass = this.getPass('shadow', () => shadowMaskFrag(this.volume ? this.tier.cascades : 0, this.tier.shadowSteps, this.tier.contactSteps), {
         uDFOn: { value: 0 }, uContactOn: { value: 0 }, uContactLen: { value: 0.3 }, uNormalBias: { value: 1 }, uStartBias: { value: 1.5 },
@@ -482,9 +567,13 @@ export class Lumina implements Effect {
     this.cur = cur;
     const nCas = this.volume ? this.tier.cascades : 0;
     const worldOn = this.volume?.stats.ready && this.radianceVolume.enabled ? 1 : 0;
-    const halfRes = new Vector2(this.hw, this.hh);
+    const halfRes = this.halfResV.set(this.hw, this.hh);
     const giOn = this.gi.enabled;
     const aoOn = this.ao.enabled;
+    // shared motion vectors (core velocity buffer) when some effect asked for them: object motion
+    // reprojects through them; without, temporal passes use camera reprojection + rejection only
+    const velCtx = ctx as FrameContext & { velocityTexture?: Texture | null; velocityIsCurrent?: boolean };
+    const vel = this.temporal.useVelocity && velCtx.velocityTexture && velCtx.velocityIsCurrent !== false ? velCtx.velocityTexture : null;
 
     // 1. half-res depth + normals
     const gbPass = this.getPass('gb', () => GB_DOWN_FRAG, { tNormal: { value: null }, uHasNormal: { value: 0 } });
@@ -497,7 +586,7 @@ export class Lumina implements Effect {
     // 1b. local lights: tile light lists, stochastic DF visibility (half res), temporal + spatial
     const L = this.lights;
     const lightsOn = L.enabled && L.count > 0 && !!ctx.normalTexture;
-    const lightShadowOn = lightsOn && L.shadows.enabled;
+    const lightShadowOn = lightsOn && L.shadows.enabled && this.tier.lightShadows !== false;
     if (lightsOn) {
       const tc = this.getPass('tileCull', () => TILE_CULL_FRAG, { tGB: { value: null }, uHalfRes: { value: new Vector2() } });
       tc.uniforms.tGB.value = T.gb[cur].texture;
@@ -508,7 +597,7 @@ export class Lumina implements Effect {
         const tier = this.tier;
         const ls = this.getPass('lightSample', () => lightSampleFrag(nCas, tier.lightSteps, tier.lightDetMax, Math.max(tier.lightContact, 1)), {
           tGB: { value: null }, tNormal: { value: null }, tAlbedo: { value: null }, tTiles0: { value: null }, tTiles1: { value: null },
-          uShadowOn: { value: 1 }, uWorldOn: { value: 0 }, uContactOn: { value: 0 }, uContactLen: { value: 0.25 }, uSoftness: { value: 1 },
+          uShadowOn: { value: 1 }, uWorldOn: { value: 0 }, uContactOn: { value: 0 }, uContactLen: { value: 0.25 }, uSSLen: { value: 1.5 }, uSoftness: { value: 1 },
         });
         const lu = ls.uniforms;
         lu.tGB.value = T.gb[cur].texture;
@@ -519,13 +608,18 @@ export class Lumina implements Effect {
         lu.uWorldOn.value = worldOn;
         lu.uContactOn.value = L.shadows.contact && tier.lightContact > 0 ? 1 : 0;
         lu.uContactLen.value = L.shadows.contactLength;
+        lu.uSSLen.value = L.shadows.screenLength;
         lu.uSoftness.value = L.shadows.softness;
         ls.render(renderer, T.visRaw);
         const vt = this.getPass('visTemporal', () => TEMPORAL_FRAG, {
           tCur: { value: null }, tGB: { value: null }, tGBPrev: { value: null }, tHist: { value: null }, tHistAge: { value: null },
           uHalfRes: { value: new Vector2() }, uMaxAge: { value: 16 }, uClamp: { value: 2.0 }, uReset: { value: 0 },
+          tVel: { value: null }, uVelOn: { value: 0 }, uReject: { value: 1 },
         });
         const vu = vt.uniforms;
+        vu.tVel.value = vel;
+        vu.uVelOn.value = vel ? 1 : 0;
+        vu.uReject.value = this.temporal.rejection ? 1 : 0;
         vu.tCur.value = T.visRaw.texture;
         vu.tGB.value = T.gb[cur].texture;
         vu.tGBPrev.value = T.gb[prev].texture;
@@ -547,9 +641,22 @@ export class Lumina implements Effect {
       this.profiler.end();
     }
 
+    // 1c. dynamic occluders: contact AO + local-light occluder shadows (half res, deterministic)
+    const occOn = (this.worldU.uOccMask.value as number) !== 0 && (this.worldU.uOccCount.value as number) > 0;
+    if (occOn) {
+      const op = this.getPass('occ', () => OCC_PASS_FRAG, { tGB: { value: null }, uLightsOn: { value: 0 }, tTiles0: { value: null }, tTiles1: { value: null } });
+      op.uniforms.tGB.value = T.gb[cur].texture;
+      op.uniforms.tTiles0.value = T.tiles.textures[0];
+      op.uniforms.tTiles1.value = T.tiles.textures[1];
+      op.uniforms.uLightsOn.value = lightsOn ? 1 : 0;
+      this.profiler.begin('occluders');
+      op.render(renderer, T.occOut);
+      this.profiler.end();
+    }
+
     // 2-4. GI + AO
     if (giOn || aoOn) {
-      const ss = this.getPass('ssgi', () => ssgiFrag(nCas, this.tier.slices, this.tier.steps), {
+      const ss = this.getPass('ssgi', () => ssgiFrag(nCas, this.tier.slices, this.tier.steps, this.tier.giTraceSteps ?? 32), {
         tGB: { value: null }, tLit: { value: null }, uHalfRes: { value: new Vector2() }, uRadius: { value: 2 }, uMaxRadiusPx: { value: 200 },
         uThickness: { value: 0.5 }, uWorldOn: { value: 0 }, uSkyOn: { value: 1 }, uSSOn: { value: 1 },
       });
@@ -568,8 +675,12 @@ export class Lumina implements Effect {
       const tp = this.getPass('temporal', () => TEMPORAL_FRAG, {
         tCur: { value: null }, tGB: { value: null }, tGBPrev: { value: null }, tHist: { value: null }, tHistAge: { value: null },
         uHalfRes: { value: new Vector2() }, uMaxAge: { value: 24 }, uClamp: { value: 2.5 }, uReset: { value: 0 },
+        tVel: { value: null }, uVelOn: { value: 0 }, uReject: { value: 1 },
       });
       const tu = tp.uniforms;
+      tu.tVel.value = vel;
+      tu.uVelOn.value = vel ? 1 : 0;
+      tu.uReject.value = this.temporal.rejection ? 1 : 0;
       tu.tCur.value = T.giRaw.texture;
       tu.tGB.value = T.gb[cur].texture;
       tu.tGBPrev.value = T.gb[prev].texture;
@@ -588,9 +699,11 @@ export class Lumina implements Effect {
       (su.uHalfRes.value as Vector2).copy(halfRes);
       su.tIn.value = T.giHist[cur].textures[0];
       su.uStep.value = 1;
-      sp.render(renderer, T.giTmp);
-      su.tIn.value = T.giTmp.texture;
-      su.uStep.value = 2;
+      if ((this.tier.spatial ?? 2) >= 2) {
+        sp.render(renderer, T.giTmp);
+        su.tIn.value = T.giTmp.texture;
+        su.uStep.value = 2;
+      }
       sp.render(renderer, T.giOut);
       this.profiler.end();
     }
@@ -601,8 +714,11 @@ export class Lumina implements Effect {
       uHalfRes: { value: new Vector2() }, uGIOn: { value: 1 }, uAOOn: { value: 1 }, uGIIntensity: { value: 1 }, uAOIntensity: { value: 1 },
       uAOOnGI: { value: 0 }, uIndirectOn: { value: 1 },
       tVis: { value: null }, tTiles0: { value: null }, tTiles1: { value: null }, uLightsOn: { value: 0 }, uLightShadowOn: { value: 0 }, uLightDebug: { value: 0 },
+      tOccOut: { value: null }, uOccOn: { value: 0 },
     });
     const du = dc.uniforms;
+    du.tOccOut.value = T.occOut.texture;
+    du.uOccOn.value = occOn ? 1 : 0;
     du.tInput.value = input;
     du.tNormal.value = ctx.normalTexture;
     du.tAlbedo.value = ctx.albedoTexture;
@@ -627,7 +743,26 @@ export class Lumina implements Effect {
 
     // 6. reflections
     const reflOn = this.reflections.enabled && !!ctx.normalTexture;
-    if (reflOn) {
+    const probeOnly = !!this.tier.reflProbeOnly;
+    // environment probe (scene.environment cube): off-screen fallback of the tracer, or the whole
+    // reflection on probe-only tiers
+    const env = ctx.scene.environment as (CubeTexture & { isRenderTargetTexture?: boolean }) | null;
+    const envOn = this.reflections.environment && !!env && !!env.isCubeTexture;
+    const eu = this.envU;
+    eu.uEnvOn.value = envOn ? 1 : 0;
+    eu.tEnv.value = envOn ? env : null;
+    if (envOn) {
+      const img = env.image as Array<{ width?: number }> | { width?: number } | undefined;
+      const size = (Array.isArray(img) ? img[0]?.width : img?.width) ?? 128;
+      eu.uEnvMaxLod.value = env.mipmaps && env.mipmaps.length > 1 ? env.mipmaps.length - 1 : Math.max(0, Math.log2(size) - 2);
+      eu.uEnvFlip.value = env.isRenderTargetTexture ? 1 : -1;
+      eu.uEnvIntensity.value = this.reflections.envIntensity;
+      const pp = this.reflections.probePosition ?? (ctx.shared.get('envProbePosition') as Vector3 | undefined);
+      if (pp) this.probePos.copy(pp);
+      else { this.probePos.copy(ctx.cameraPosition); this.probePos.y = Math.max(this.probePos.y, 1.2); }
+      (eu.uProbePos.value as Vector3).copy(this.probePos);
+    }
+    if (reflOn && !probeOnly) {
       // hi-Z pyramid of 1/depth
       this.profiler.begin('reflections');
       const hb = this.getPass('hiz', () => HIZ_BUILD_FRAG, {
@@ -651,29 +786,13 @@ export class Lumina implements Effect {
         tNormal: { value: null }, tLit: { value: null }, uMaxRough: { value: 1 }, uMaxDist: { value: 40 }, uWorldOn: { value: 0 },
         uSkyOn: { value: 1 }, uLitSize: { value: new Vector2() },
         tHizA: { value: null }, tHizB: { value: null }, uHizOff: { value: this.hizOff }, uHizLevels: { value: 1 },
-        tEnv: { value: null }, uEnvOn: { value: 0 }, uEnvMaxLod: { value: 0 }, uEnvFlip: { value: 1 }, uEnvIntensity: { value: 1 },
-        uProbePos: { value: new Vector3() }, uScreenHitOn: { value: 1 },
+        ...this.envU, uScreenHitOn: { value: 1 },
       });
       const ru = rp.uniforms;
       ru.tHizA.value = T.hizA.texture;
       ru.tHizB.value = T.hizB.texture;
       ru.uHizLevels.value = this.hizLevels;
       ru.uScreenHitOn.value = this.reflections.screenHits ? 1 : 0;
-      const env = ctx.scene.environment as (CubeTexture & { isRenderTargetTexture?: boolean }) | null;
-      const envOn = this.reflections.environment && !!env && !!env.isCubeTexture;
-      ru.uEnvOn.value = envOn ? 1 : 0;
-      ru.tEnv.value = envOn ? env : null;
-      if (envOn) {
-        const img = env.image as Array<{ width?: number }> | { width?: number } | undefined;
-        const size = (Array.isArray(img) ? img[0]?.width : img?.width) ?? 128;
-        ru.uEnvMaxLod.value = env.mipmaps && env.mipmaps.length > 1 ? env.mipmaps.length - 1 : Math.max(0, Math.log2(size) - 2);
-        ru.uEnvFlip.value = env.isRenderTargetTexture ? 1 : -1;
-        ru.uEnvIntensity.value = this.reflections.envIntensity;
-        const pp = this.reflections.probePosition ?? (ctx.shared.get('envProbePosition') as Vector3 | undefined);
-        if (pp) this.probePos.copy(pp);
-        else { this.probePos.copy(ctx.cameraPosition); this.probePos.y = Math.max(this.probePos.y, 1.2); }
-        (ru.uProbePos.value as Vector3).copy(this.probePos);
-      }
       ru.tNormal.value = ctx.normalTexture;
       ru.tLit.value = T.lit[cur].texture;
       ru.uMaxRough.value = this.reflections.maxRoughness;
@@ -683,9 +802,12 @@ export class Lumina implements Effect {
       rp.render(renderer, T.refl);
       const rtp = this.getPass('reflTemporal', () => REFL_TEMPORAL_FRAG, {
         tCur: { value: null }, tHist: { value: null }, tNormal: { value: null }, uReflRes: { value: new Vector2() },
-        uHalf: { value: 0 }, uReset: { value: 0 }, uBlend: { value: 0.25 },
+        uHalf: { value: 0 }, uReset: { value: 0 }, uBlend: { value: 0.25 }, tVel: { value: null }, uVelOn: { value: 0 }, uReject: { value: 1 },
       });
       const tu = rtp.uniforms;
+      tu.tVel.value = vel;
+      tu.uVelOn.value = vel ? 1 : 0;
+      tu.uReject.value = this.temporal.rejection ? 1 : 0;
       tu.tCur.value = T.refl.texture;
       tu.tHist.value = T.reflHist[prev].texture;
       tu.tNormal.value = ctx.normalTexture;
@@ -707,6 +829,7 @@ export class Lumina implements Effect {
         tLit: { value: null }, tNormal: { value: null }, tAlbedo: { value: null }, tRefl: { value: null }, tGI: { value: null },
         tGB: { value: null }, tMask: { value: null }, tVis: { value: null }, uHalfRes: { value: new Vector2() }, uReflOn: { value: 0 }, uReflHalf: { value: 0 },
         uReflIntensity: { value: 1 }, uMaxRough: { value: 1 }, uAOOn: { value: 1 }, uGIOn: { value: 1 }, uDebug: { value: 0 },
+        uReflProbe: { value: 0 }, ...this.envU,
       });
       const fu = fp.uniforms;
       fu.tLit.value = T.lit[cur].texture;
@@ -720,6 +843,7 @@ export class Lumina implements Effect {
       (fu.uHalfRes.value as Vector2).copy(halfRes);
       fu.uReflOn.value = reflOn ? 1 : 0;
       fu.uReflHalf.value = this.tier.reflHalf ? 1 : 0;
+      fu.uReflProbe.value = probeOnly ? 1 : 0;
       fu.uReflIntensity.value = this.reflections.intensity;
       fu.uMaxRough.value = this.reflections.maxRoughness;
       fu.uAOOn.value = aoOn ? 1 : 0;
@@ -736,6 +860,7 @@ export class Lumina implements Effect {
   dispose(): void {
     this.unhookScene();
     this.lights.dispose();
+    this.occluders.dispose();
     this.restoreMaterials();
     this.disposePasses();
     this.disposeTargets();
@@ -778,7 +903,7 @@ export class Lumina implements Effect {
   private disposeTargets(): void {
     if (!this.targets) return;
     const T = this.targets;
-    [T.mask, ...T.gb, T.giRaw, ...T.giHist, T.giTmp, T.giOut, ...T.lit, T.refl, ...T.reflHist, T.tiles, T.visRaw, ...T.visHist, T.visOut, T.hizA, T.hizB].forEach((t) => t.dispose());
+    [T.mask, ...T.gb, T.giRaw, ...T.giHist, T.giTmp, T.giOut, ...T.lit, T.refl, ...T.reflHist, T.tiles, T.occTiles, T.occOut, T.visRaw, ...T.visHist, T.visOut, T.hizA, T.hizB].forEach((t) => t.dispose());
     this.targets = null;
   }
 
@@ -815,6 +940,8 @@ export class Lumina implements Effect {
     } else if ((o as Light).isLight) {
       this.lights.visitThreeLight(o as Light);
     }
+    const ud = o.userData;
+    if (ud.luminaOccluder !== undefined || ud.luminaOccluders !== undefined) this.occluders.visit(o);
   };
 
   /**

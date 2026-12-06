@@ -220,7 +220,7 @@ def cdt_fill(uv_b, h, margin=0.6):
 
 
 def prism_cutter(F, chart, outline, depth=0.06, out=0.08, chamfer=0.0, step=0.004, mat_wall=0, mat_chamfer=1,
-                 depth_fn=None, cap_h=0.03):
+                 depth_fn=None, cap_h=0.03, mat_inner=None):
     """Closed cutter solid for a closed chart outline. Returns (V, faces, face_mats).
     Walls run along the chart rays; an optional 45-degree chamfer at the surface (faces tagged
     mat_chamfer) gives the opening a small bevelled edge. Caps are CDT-filled (sliver free):
@@ -282,7 +282,7 @@ def prism_cutter(F, chart, outline, depth=0.06, out=0.08, chamfer=0.0, step=0.00
         faces.append([a, b, c] if outer_ok else [c, b, a])
         mats.append(mat_wall)
         faces.append([base + c, base + b, base + a] if outer_ok else [base + a, base + b, base + c])
-        mats.append(mat_wall)
+        mats.append(mat_wall if mat_inner is None else mat_inner)
     return V, faces, mats
 
 
@@ -342,18 +342,22 @@ def ribbon_cutter(F, chart, curve, width=0.0035, depth=0.007, chamfer=0.0012, ou
     return V, fo, mats
 
 
-def patch(F, chart, outline, offset=0.0, hole=None, h=0.02, step=0.006, normal_offset=True, grid=True, return_loop=False):
+def patch(F, chart, outline, offset=0.0, hole=None, h=0.02, step=0.006, normal_offset=True, grid=True, return_loop=False,
+          holes=None):
     """Surface patch over a closed chart outline (optionally with a hole), lifted onto F=0 and
     pushed `offset` metres inward. Returns (V, tris, N) with analytic normals N."""
     uv_o = resample_closed(outline, step)
     if _poly_area(uv_o) < 0:
         uv_o = uv_o[::-1]
     loops = [uv_o]
-    if hole is not None:
-        uv_h = resample_closed(hole, step)
+    holes = list(holes or []) + ([hole] if hole is not None else [])
+    uv_hs = []
+    for hl in holes:
+        uv_h = resample_closed(hl, step)
         if _poly_area(uv_h) > 0:
             uv_h = uv_h[::-1]
         loops.append(uv_h)
+        uv_hs.append(uv_h)
     pts = [p for lp in loops for p in lp]
     edges = []
     off = 0
@@ -369,7 +373,7 @@ def patch(F, chart, outline, offset=0.0, hole=None, h=0.02, step=0.006, normal_o
         G = np.stack([gu.ravel(), gv.ravel()], 1)
         dist = sd_polygon(G[:, 0], G[:, 1], uv_o)
         keep = dist < -0.6 * h
-        if hole is not None:
+        for uv_h in uv_hs:
             keep &= sd_polygon(G[:, 0], G[:, 1], uv_h) > 0.6 * h
         pts += list(G[keep])
     faces_in = [list(range(len(uv_o)))]
@@ -381,7 +385,7 @@ def patch(F, chart, outline, offset=0.0, hole=None, h=0.02, step=0.006, normal_o
             inv[o_] = out_i
     outer_loop = [inv[i] for i in range(len(uv_o)) if i in inv]
     tris = np.array([f for f in fc if len(f) == 3])
-    if hole is not None:
+    for uv_h in uv_hs:
         cen = U[tris].mean(1)
         tris = tris[sd_polygon(cen[:, 0], cen[:, 1], uv_h) > 0]
     S, _, ok = raycast(F, chart, U)

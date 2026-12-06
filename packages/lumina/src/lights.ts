@@ -172,11 +172,22 @@ export class LuminaLights {
   enabled = true;
   /** Global multiplier. */
   intensity = 1;
-  readonly shadows = { enabled: true, softness: 1, contact: true, contactLength: 0.25 };
+  /**
+   * Local-light shadows. `contact`: screen-space shadow march from the receiver towards the light
+   * (thin geometry the voxels miss: bodywork shells, poles, railings). `contactLength`: minimum march
+   * length (m); `screenLength`: march length used when the light is farther (m, capped by the light
+   * distance).
+   */
+  readonly shadows = { enabled: true, softness: 1, contact: true, contactLength: 0.25, screenLength: 1.5 };
   /** Inject local lights into the radiance volume (they bounce). */
   bounce = true;
   /** Emissive meshes as specular area lights. Rebuilt on setScene()/invalidate(). */
-  readonly emissive = { enabled: true, specular: 1, minRadiance: 0.4, shadows: false };
+  /**
+   * `shadows`: DF shadows for emitter lights (off: emitters mounted on walls self-shadow in the DF).
+   * `screenShadows`: screen-space-only shadows for them (stops lamp speculars leaking through
+   * visible thin shells such as car bodywork around a head lamp).
+   */
+  readonly emissive = { enabled: true, specular: 1, minRadiance: 0.4, shadows: false, screenShadows: true };
   /**
    * Which three.js lights Lumina takes over: 'all' Point/Spot/RectArea lights (default), only
    * 'flagged' ones (`userData.luminaLight = true`), or 'none'. `userData.luminaLight = false`
@@ -539,7 +550,8 @@ export class LuminaLights {
     const k = l.intensity;
     const c = l.color;
     const type = l.type === 'sphere' ? 0 : l.type === 'spot' ? 1 : l.type === 'tube' ? 2 : 3;
-    const flags = (l.castShadow && this.shadows.enabled ? 1 : 0) | (l.twoSided ? 2 : 0) | (l.source === 'emissive' ? 4 : 0);
+    const ssOnly = l.source === 'emissive' && !l.castShadow && this.emissive.screenShadows && this.shadows.enabled;
+    const flags = (l.castShadow && this.shadows.enabled ? 1 : 0) | (l.twoSided ? 2 : 0) | (l.source === 'emissive' ? 4 : 0) | (ssOnly ? 8 : 0);
     // T0
     d[o] = p.x; d[o + 1] = p.y; d[o + 2] = p.z; d[o + 3] = range;
     // T1

@@ -23,30 +23,21 @@ vec3 fromYCoCg(vec3 c) { return vec3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z
 // ---------------------------------------------------------------------------------------------
 export const MOTION_FRAG = GLSL_COMMON + /* glsl */ `
 uniform sampler2D tDepth;
-uniform sampler2D tObjVel;
+uniform sampler2D tVel;         // core velocity buffer: xy = curUv - prevUv (unjittered), z = prev view depth
 uniform sampler2D tPrevMotion;
 uniform sampler2D tColor;
 uniform sampler2D tScene;
-uniform mat4 uInvViewProj;      // jittered, current
-uniform mat4 uPrevViewProj;     // unjittered, previous
+uniform sampler2D tMask;        // optional external reactive mask (ctx.shared 'reactiveMask'), r = 0..1
+uniform float uHasMask;
 uniform vec2 uJitterUv;         // current jitter in uv
 uniform vec2 uPrevJitterUv;
 uniform vec2 uRes;
 uniform float uNear;
 uniform float uFar;
-uniform float uHasObj;
 uniform float uPrevValid;
 uniform float uReactive;
 uniform float uDisocclusion;
 out vec4 fragColor;
-
-// camera-only reprojection of a depth sample; returns previous unjittered uv and previous view depth
-vec3 reproject(vec2 uv, float d) {
-  vec4 w = uInvViewProj * vec4(uv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
-  w /= w.w;
-  vec4 pc = uPrevViewProj * w;
-  return vec3(pc.xy / pc.w * 0.5 + 0.5, pc.w);
-}
 
 float overlay(ivec2 q) {
   return luminance(max(texelFetch(tColor, q, 0).rgb - texelFetch(tScene, q, 0).rgb, 0.0));
@@ -69,24 +60,14 @@ void main() {
     if (d < dmin) { dmin = d; pmin = q; }
     dmax = max(dmax, d);
   }
-  vec2 uvMin = (vec2(pmin) + 0.5) / uRes;
-  vec3 rp = reproject(uvMin, dmin);
-  vec2 vel = (uvMin - uJitterUv) - rp.xy;
-  if (uHasObj > 0.5) {
-    vec4 ov = texelFetch(tObjVel, pmin, 0);
-    if (ov.a > 0.5) vel = ov.xy;
-  }
+  vec2 vel = texelFetch(tVel, pmin, 0).xy;
 
   float zc = linearizeDepth(dc, uNear, uFar);
   float trust = 1.0;
   vec2 uv = (vec2(p) + 0.5) / uRes;
-  vec3 rc = reproject(uv, dc);
-  vec2 puv = rc.xy;
-  float expZ = rc.z;
-  if (uHasObj > 0.5) {
-    vec4 ov = texelFetch(tObjVel, p, 0);
-    if (ov.a > 0.5) { puv = (uv - uJitterUv) - ov.xy; expZ = ov.z; }
-  }
+  vec4 vc = texelFetch(tVel, p, 0);
+  vec2 puv = (uv - uJitterUv) - vc.xy;
+  float expZ = vc.z;
   if (any(lessThan(puv, vec2(0.0))) || any(greaterThan(puv, vec2(1.0)))) trust = 0.0;
   else if (uPrevValid > 0.5 && uDisocclusion > 0.0 && dc < 1.0) {
     // previous frame's linear depth around the reprojected point (previous texels are jittered)
@@ -104,13 +85,11 @@ void main() {
     float tol = 0.015 + 0.5 * min(slope, 0.5);
     trust = 1.0 - smoothstep(tol, tol * 3.0, best) * uDisocclusion;
   }
+  float rr = 0.0;
   if (uReactive > 0.0) {
-    // thin additive overlays composited after the main pass (rain streaks, sparks): their
-    // contribution is high-frequency, unlike fog/clouds. Lower history trust there.
-    // a 1-texel ridge along at least one axis (streak), not merely an edge of a large overlay
-    // such as clouds over the sky
-    // Neighbours at a clearly different depth do not count (a 1-px sky gap between leaves shows
-    // the clouds composited over the sky: that is not a streak).
+    // thin additive overlays composited after the main pass (rain streaks, sparks): a 1-texel
+    // ridge of (input - scene colour) along at least one axis. Neighbours at a clearly different
+    // depth do not count (a 1-px sky gap between leaves shows clouds composited over the sky).
     float oc = overlay(p);
     vec4 zc4 = vec4(linearizeDepth(dcross.x, uNear, uFar), linearizeDepth(dcross.y, uNear, uFar),
                     linearizeDepth(dcross.z, uNear, uFar), linearizeDepth(dcross.w, uNear, uFar));
@@ -119,12 +98,19 @@ void main() {
     float r = same.y ? overlay(clamp(p + ivec2(1, 0), ivec2(0), mx)) : oc;
     float dn = same.z ? overlay(clamp(p - ivec2(0, 1), ivec2(0), mx)) : oc;
     float up = same.w ? overlay(clamp(p + ivec2(0, 1), ivec2(0), mx)) : oc;
-    float ridge = max(oc - max(l, r), oc - max(dn, up));
+    // Rain is a near-vertical streak: a ridge across x that CONTINUES along y. Requiring the
+    // continuation (>= 2 of the 4 texels above/below at >= half the brightness) rejects the
+    // per-pixel noise / texture detail that GI, reflections and fog add after the main pass.
+    float ridge = oc - max(l, r);
+    float th = 0.5 * oc;
+    float along = step(th, up) + step(th, dn)
+                + step(th, overlay(clamp(p + ivec2(0, 2), ivec2(0), mx))) + step(th, overlay(clamp(p - ivec2(0, 2), ivec2(0), mx)));
     float lc = luminance(texelFetch(tColor, p, 0).rgb);
-    float rr = clamp(ridge / (lc + 0.02) * uReactive * 2.0, 0.0, 0.9);
-    trust = min(trust, 1.0 - rr);
+    rr = clamp(ridge / (lc + 0.02) * uReactive * 2.0, 0.0, 1.0) * step(1.5, along);
   }
-  fragColor = vec4(vel, zc, trust);
+  if (uHasMask > 0.5) rr = max(rr, texture(tMask, uv).r);
+  // w packs history trust (disocclusion, 0..1) + 2 x reactive level (0..15)
+  fragColor = vec4(vel, zc, trust + 2.0 * floor(rr * 15.0 + 0.5));
 }`;
 
 // ---------------------------------------------------------------------------------------------
@@ -155,6 +141,9 @@ layout(location = 1) out vec4 oAux;
 
 // Catmull-Rom history fetch in 5 bilinear taps (corners dropped). rgb tonemapped, a = weight.
 vec4 historyCR(vec2 uv) {
+#ifdef LOW_QUALITY
+  return texture(tHist, uv);
+#endif
   vec2 pos = uv * uOutRes;
   vec2 tc1 = floor(pos - 0.5) + 0.5;
   vec2 f = pos - tc1;
@@ -215,11 +204,13 @@ void main() {
   vec4 mo = texelFetch(tMotion, clamp(kc, ivec2(0), mx), 0);
   vec2 puv = uv - mo.xy;
   float speed = length(mo.xy * uOutRes);
-  float trust = mo.w;
+  float rq = floor(mo.w * 0.5);
+  float trust = mo.w - 2.0 * rq;          // disocclusion trust
+  float react = rq / 15.0;                // thin overlay (rain) on this pixel
   bool off = any(lessThan(puv, vec2(0.0))) || any(greaterThan(puv, vec2(1.0)));
   vec4 h = historyCR(puv);
   vec4 aux = texelFetch(tAux, clamp(ivec2(puv * uOutRes), ivec2(0), ivec2(uOutRes) - 1), 0);
-  float W = max(h.a, 0.0) * trust;
+  float W = max(h.a, 0.0) * trust * (1.0 - 0.9 * react);
   if (uReset > 0.5 || off) { W = 0.0; aux = vec4(0.0); }
   vec3 hy = toYCoCg(clamp(h.rgb, 0.0, 0.9998));
 
@@ -236,27 +227,34 @@ void main() {
   vec3 bmin = max(m1 - ext, cmin), bmax = min(m1 + ext, cmax);
   // anti-flicker: pixels whose luma OSCILLATES around the history (sub-pixel speculars, wires
   // that only some jitter phases hit) get a wider box while the view is (nearly) still.
-  float fl = aux.y * uAntiFlicker * stat * stat;
+  // aux.y < 0 marks "an overlay (rain) crossed this pixel recently": its luma oscillation is not
+  // flicker of the scene, and widening the box there is exactly what leaves rain trails.
+  float rmem = max(max(-aux.y, 0.0) - 0.125, react);
+#ifndef LOW_QUALITY
+  float fl = max(aux.y, 0.0) * uAntiFlicker * stat * stat;
   vec3 fe = vec3(fl, fl * 0.25, fl * 0.25);
   bmin -= fe; bmax += fe;
+#endif
 
   // Locks (thin-feature preservation, cf. FSR2): when the nearest input sample is a 1-texel
   // ridge (wire, fence slat, specular glint), remember its luma for a few frames and keep the
   // clip box open towards it, so phases in which the jitter misses the feature do not erase it
   // from history. Locks follow the reprojection, die on disocclusion and fade with speed.
   float yc = ys[4], ridge = 0.0;
+#ifndef LOW_QUALITY
   for (int i = 0; i < 4; i++) {
     float a = ys[i], b = ys[8 - i];
     float d1 = yc - a, d2 = yc - b;
     if (d1 * d2 > 0.0) ridge = max(ridge, min(abs(d1), abs(d2)) / (0.08 + max(yc, max(a, b))));
   }
+#endif
   vec2 dk = (vec2(kc) + 0.5 - sp) * uCovScale;
   float nearW = exp(-2.29 * dot(dk, dk));
   // aux.z packs lock strength (fraction) + 2 x consecutive frames the lock luma was missing
   float misses = floor(aux.z * 0.5);
-  float lock = (aux.z - 2.0 * misses) * trust * (1.0 - clamp((speed - 2.0) / 6.0, 0.0, 1.0));
+  float lock = (aux.z - 2.0 * misses) * trust * (1.0 - clamp((speed - 2.0) / 6.0, 0.0, 1.0)) * (1.0 - react);
   float lockY = aux.w;
-  if (ridge > uLockThreshold && nearW > 0.2) { lock = 1.0; lockY = yc; misses = 0.0; }
+  if (ridge > uLockThreshold && nearW > 0.2 && rmem <= 0.0) { lock = 1.0; lockY = yc; misses = 0.0; }
   else {
     lock = max(lock - uLockDecay, 0.0);
     // is the locked luma still somewhere in this frame's neighbourhood? A wire that the jitter
@@ -284,8 +282,9 @@ void main() {
 
   float dY = cur.x - hy.x;
   float osc = (dY * aux.x < 0.0) ? min(abs(dY), abs(aux.x)) : 0.0;
-  float flick = mix(aux.y, osc, 0.2) * trust;
+  float flick = mix(max(aux.y, 0.0), osc, 0.2) * trust;
   if (W <= 0.0) flick = 0.0;
+  if (rmem > 0.0) flick = -rmem;
 
   vec3 rgb = fromYCoCg(res);
   if (any(isnan(rgb)) || any(isinf(rgb))) { rgb = vec3(0.0); Wn = 0.0; }
@@ -469,8 +468,9 @@ vec3 histT(vec2 uv) {
   return uLinearInput > 0.5 ? tm(max(c, 0.0)) : c;
 }
 vec3 fetchT(ivec2 p) {
-  vec3 c = texelFetch(tHist, clamp(p, ivec2(0), ivec2(uOutRes) - 1), 0).rgb;
-  return uLinearInput > 0.5 ? tm(max(c, 0.0)) : c;
+  // TAA off: the input is the INTERNAL-resolution colour (plain bilinear upscale when renderScale < 1)
+  if (uLinearInput > 0.5) return histT((vec2(p) + 0.5) / uOutRes);
+  return texelFetch(tHist, clamp(p, ivec2(0), ivec2(uOutRes) - 1), 0).rgb;
 }
 
 // AMD FidelityFX RCAS (robust contrast-adaptive sharpening), on tonemapped colour
@@ -686,5 +686,28 @@ void main() {
     c = max(c * (1.0 + n * amp), 0.0) + n * amp * 0.004;
     c = max(c, 0.0);
   }
+  fragColor = vec4(c, 1.0);
+}`;
+
+// ---------------------------------------------------------------------------------------------
+// Debug views (lens.debugView): velocity / reactive / trust
+// ---------------------------------------------------------------------------------------------
+export const DEBUG_FRAG = /* glsl */ `
+uniform sampler2D tMotion;
+uniform sampler2D tVel;
+uniform int uMode;
+uniform vec2 uInRes;
+out vec4 fragColor;
+void main() {
+  ivec2 k = clamp(ivec2(vUv * uInRes), ivec2(0), ivec2(uInRes) - 1);
+  vec4 m = texelFetch(tMotion, k, 0);
+  float rq = floor(m.w * 0.5);
+  vec3 c;
+  if (uMode == 1) {
+    vec4 v = texelFetch(tVel, k, 0);
+    vec2 px = v.xy * uInRes;              // internal pixels per frame
+    c = vec3(abs(px) * 0.2, v.w > 0.5 ? 0.5 : 0.0);
+  } else if (uMode == 2) c = vec3(rq / 15.0);
+  else c = vec3(m.w - 2.0 * rq);
   fragColor = vec4(c, 1.0);
 }`;

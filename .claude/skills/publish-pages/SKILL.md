@@ -20,7 +20,7 @@ means: verify locally, commit, push, then confirm the deploy. Nothing is uploade
    ```sh
    node scripts/shot.mjs showcase --out shots/check.png --wait 7000 --query "ui=0"
    ```
-   Pages: `showcase strata lumina atmos horde lens patina`.
+   Pages: `showcase canyon verdant strata lumina atmos horde lens patina`.
 
 2. **Rebuild WASM only if a crate changed** (`packages/*/crate`): `pnpm build:wasm`, and commit the
    updated `packages/<name>/wasm/*.wasm`. The workflow has no Rust toolchain and uses the committed

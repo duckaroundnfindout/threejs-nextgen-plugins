@@ -13,7 +13,9 @@ import {
   type ColorRepresentation,
   type Ray,
 } from 'three';
+import type { VelocityProvider } from '@threejs-nextgen/core';
 import type { HordeArchetype } from './archetype';
+import { SKIN_VELOCITY_VERT } from './material';
 import { P, type HordeWasm } from './wasm';
 
 export type Behavior = 'idle' | 'wander' | 'goal' | 'flow' | 'poi';
@@ -99,8 +101,12 @@ interface Region {
   lod: number;
   index: number;
   buffer: InstancedInterleavedBuffer;
+  /** Previous-frame records (hordeP0/P1), uploaded only when motion vectors are consumed. */
+  prevBuffer: InstancedInterleavedBuffer;
   meshes: Mesh[];
   triangles: number;
+  count: number;
+  prevFrame: number;
 }
 
 const _proj = new Matrix4();
@@ -140,6 +146,12 @@ export class HordeCrowd {
   stepBudgetMs = 2.5;
   /** Master switch: when false the crowd is hidden and costs nothing per frame. */
   enabled = true;
+  /**
+   * Per-pixel motion vectors for the crowd (root motion + animated pose) in the pipeline's shared
+   * velocity buffer, when a consumer asks for them (e.g. Lens TAA). Costs one extra skinned,
+   * colour-only-to-velocity draw per visible region and an 8-float upload per visible agent.
+   */
+  motionVectors = true;
   simRate: number;
   substeps: number;
   readonly stats: CrowdStats;
@@ -158,6 +170,8 @@ export class HordeCrowd {
   private acc = 0;
   private alpha = 0;
   private outPtr = 0;
+  private prevPtr = 0;
+  private updates = 0;
   private readonly bounds: { minX: number; minZ: number; maxX: number; maxZ: number };
 
   constructor(wasm: HordeWasm, archetypes: HordeArchetype[], options: CrowdOptions) {
@@ -201,6 +215,7 @@ export class HordeCrowd {
     });
     e.crowd_alloc(this.handle);
     this.outPtr = e.crowd_out(this.handle);
+    this.prevPtr = e.crowd_prev_out(this.handle);
 
     // ---- one instanced draw per (archetype x part x LOD); parts of a (arch, LOD) share one
     // instance buffer (= one bufferSubData per LOD per frame)
@@ -212,6 +227,16 @@ export class HordeCrowd {
         buffer.setUsage(DynamicDrawUsage);
         const i0 = new InterleavedBufferAttribute(buffer, 4, 0);
         const i1 = new InterleavedBufferAttribute(buffer, 4, 4);
+        const prevBuffer = new InstancedInterleavedBuffer(wasm.f32(this.prevPtr + index * this.capacity * 8 * 4, this.capacity * 8), 8, 1);
+        prevBuffer.setUsage(DynamicDrawUsage);
+        const p0 = new InterleavedBufferAttribute(prevBuffer, 4, 0);
+        const p1 = new InterleavedBufferAttribute(prevBuffer, 4, 4);
+        const region = { arch: ai, lod: l, index, buffer, prevBuffer, meshes: [] as Mesh[], triangles: 0, count: 0, prevFrame: -1 };
+        const velocity: VelocityProvider = {
+          vertexShader: SKIN_VELOCITY_VERT,
+          uniforms: a.uniforms,
+          isMoving: () => this.velocityFor(region),
+        };
         const meshes: Mesh[] = [];
         let triangles = 0;
         for (const part of a.parts) {
@@ -221,6 +246,8 @@ export class HordeCrowd {
           for (const name of Object.keys(src.attributes)) g.setAttribute(name, src.getAttribute(name));
           g.setAttribute('hordeI0', i0);
           g.setAttribute('hordeI1', i1);
+          g.setAttribute('hordeP0', p0);
+          g.setAttribute('hordeP1', p1);
           g.instanceCount = 0;
           triangles += (src.getIndex()?.count ?? 0) / 3;
           const mesh = new Mesh(g, part.material);
@@ -234,11 +261,16 @@ export class HordeCrowd {
           mesh.userData.nextgenDepthMaterial = part.prepassMaterial;
           // dynamic, instanced & skinned: keep it out of Lumina's static voxel/BVH scene
           mesh.userData.luminaIgnore = true;
+          // ...and give it contact shadows / AO there through one analytic capsule per agent
+          if (meshes.length === 0) mesh.userData.luminaOccluder = { type: 'capsule', radius: a.radius, height: a.height, attribute: 'hordeI0' };
           mesh.userData.hordeCrowd = this;
+          mesh.userData.nextgenVelocity = velocity;
           meshes.push(mesh);
           this.object3d.add(mesh);
         }
-        this.regions.push({ arch: ai, lod: l, index, buffer, meshes, triangles });
+        region.meshes = meshes;
+        region.triangles = triangles;
+        this.regions.push(region);
       }
     });
     this.rebindViews();
@@ -422,6 +454,7 @@ export class HordeCrowd {
       return;
     }
     const t0 = performance.now();
+    this.updates++;
     if (this.wasm.memory.buffer !== this.memBuffer) this.rebindViews();
     this.paramView[P.substeps] = this.substeps;
     const sv = this.statView;
@@ -473,6 +506,7 @@ export class HordeCrowd {
     let tris = 0;
     for (const r of this.regions) {
       const n = counts[r.index];
+      r.count = n;
       visible += n;
       stats.lod[r.lod] += n;
       tris += n * r.triangles;
@@ -504,10 +538,27 @@ export class HordeCrowd {
     this.statView = this.wasm.f32(e.crowd_stats(this.handle), 8);
     this.planeView = this.wasm.f32(this.planesPtr, 24);
     this.countView = this.wasm.u32(e.crowd_counts(this.handle), 32);
+    this.prevPtr = e.crowd_prev_out(this.handle);
     for (const r of this.regions) {
       r.buffer.array = this.wasm.f32(this.outPtr + r.index * this.capacity * 8 * 4, this.capacity * 8);
+      r.prevBuffer.array = this.wasm.f32(this.prevPtr + r.index * this.capacity * 8 * 4, this.capacity * 8);
     }
     this.memBuffer = this.wasm.memory.buffer;
+  }
+
+  /**
+   * Velocity-provider hook (called by the core velocity pass, once per visible mesh per frame):
+   * uploads this region's previous-frame records once per update and reports motion.
+   */
+  private velocityFor(r: Region): boolean {
+    if (!this.motionVectors || r.count === 0 || (!this.simulate && !this.animate)) return false;
+    if (r.prevFrame !== this.updates) {
+      r.prevFrame = this.updates;
+      r.prevBuffer.clearUpdateRanges();
+      r.prevBuffer.addUpdateRange(0, r.count * 8);
+      r.prevBuffer.needsUpdate = true;
+    }
+    return true;
   }
 
   /** Ray (crowd-local or world; world when `world` is true) -> agent id or -1. */

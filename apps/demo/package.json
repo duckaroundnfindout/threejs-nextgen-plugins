@@ -12,6 +12,7 @@
     "@threejs-nextgen/horde": "workspace:*",
     "@threejs-nextgen/lens": "workspace:*",
     "@threejs-nextgen/patina": "workspace:*",
+    "@threejs-nextgen/verdant": "workspace:*",
     "lil-gui": "^0.21.0",
     "three": "^0.187.0"
   },

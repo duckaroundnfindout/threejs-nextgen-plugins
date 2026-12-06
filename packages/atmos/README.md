@@ -173,7 +173,7 @@ interface AtmosOptions {
 | `exposureBias` (EV), `maxExposure`, `autoExposure`, `exposure` | exposure |
 | `sunIntensity`, `nightBoost`, `groundAltitude`, `sunAngularRadius`, `moonAngularRadius` | calibration |
 | `composite.shaftStrength`, `bloom.{strength, fogGlow, enabled}` | look |
-| `rainSystem.{dropWidth, streak, opacity, fallSpeed}` | rain look |
+| `rainSystem.{dropWidth, streak, frameBlur, opacity, fallSpeed}` | rain look (`streak` = minimum shutter in s; `frameBlur` = fraction of the frame interval a streak also covers, 0 = fixed shutter) |
 | `info`, `gpuTimings` | HUD stats; GPU ms per stage (`EXT_disjoint_timer_query_webgl2`) |
 | `dispose()` | |
 
@@ -307,7 +307,13 @@ Also exported: `AtmosComposite`, `AtmosBloom`, `PRESETS`, `QUALITY`, `DEFAULT_WE
 
 ### Rain: `rain.ts`
 - **Streaks**: instanced quads in a world-anchored 26×16×26 m box that wraps around the camera.
-  - Each streak is the head-to-tail motion segment over a 1/38 s shutter, at 8.5 m/s plus wind.
+  - Each streak is the head-to-tail motion segment over an exposure *time*, at 8.5 m/s plus wind:
+    `max(streak, frameBlur × smoothed frame interval)` (streak = 1/38 s, frameBlur = 1, capped at
+    1/12 s). Above ~38 fps the fixed shutter rules; below, a drop's streak reaches back to where
+    it was last frame, so rain stays continuous lines at 20–30 fps instead of strobing dashes.
+    Streak length never depends on a frame count. Under Lens TAA the rain is drawn after the
+    scene pass, so Lens' automatic reactive mask (post-effect input minus scene colour) keeps it
+    from being averaged away.
   - Width is the physical drop width in pixels, clamped to ≥ 1.2 px; the clamped-away part
     becomes alpha (coverage), so distant rain gets fainter, not fatter.
   - Shading approximates a drop refracting its surroundings: the blurred scene behind
@@ -339,7 +345,11 @@ After Lagarde 2013 ("Water drop 2b/3b"). Per pixel, after normal mapping:
    - the **normal flattens to world up**, so cracks and normal maps disappear under water.
 5. **Ripples**: Lagarde's 4-layer animated ripple texture. They are faded out by the texel/pixel
    footprint, since minified rings alias into dark specks; beyond that point their mean slope is
-   added as roughness instead.
+   added as roughness instead. The footprint is the geometric mean of the two `fwidth` axes, so
+   at grazing angles nearby rings stay visible (foreshortened) instead of being faded by the long
+   axis of the footprint ellipse; and the ripple normal tilt is reduced to 35 % towards grazing
+   (N·V < 0.5), because a small slope swings a grazing mirror reflection by a lot and read as
+   sparkle noise rather than rings.
 6. Cloud shadows are applied to the directional light.
 
 All patched materials share one uniform object, so a weather change is a handful of writes.

@@ -1,18 +1,78 @@
 """Blender-side helpers: mesh creation from numpy, booleans, analytic normals, materials slots."""
+import contextlib
 import bpy, bmesh
 import numpy as np
 from mathutils import Vector, Matrix
 
 
+# Blender is shared with other tools: everything this library creates lives in its own scene and
+# every datablock name carries the `car_` prefix (stripped again from the exported GLB).
+SCENE = 'cars_work'
+PREFIX = 'car_'
+
+
+def P(name):
+    return name if name.startswith(PREFIX) else PREFIX + name
+
+
+def base(name):
+    """Datablock name without the library prefix (and without a .001 suffix)."""
+    n = name[len(PREFIX):] if name.startswith(PREFIX) else name
+    return n.split('.')[0]
+
+
+def scene():
+    s = bpy.data.scenes.get(SCENE)
+    if s is None:
+        s = bpy.data.scenes.new(SCENE)
+    return s
+
+
+@contextlib.contextmanager
+def ctx():
+    """Make the cars scene current for one blocking call, then put the window back.
+
+    A plain `temp_override(scene=...)` is not enough: the glTF exporter and the renderer assign
+    `window.scene` themselves and crash on an overridden view layer. Calls into a shared session are
+    serialised, so nobody else observes the switch."""
+    s = scene()
+    wm = bpy.context.window_manager
+    win = bpy.context.window or (wm.windows[0] if wm and wm.windows else None)
+    if win is None:
+        with bpy.context.temp_override(scene=s, view_layer=s.view_layers[0]):
+            yield s
+        return
+    old, old_vl = win.scene, win.view_layer
+    try:
+        win.scene = s
+        with bpy.context.temp_override(window=win):
+            yield s
+    finally:
+        win.scene = old
+        try:
+            win.view_layer = old_vl
+        except Exception:
+            pass
+
+
+def run(fn, *a, **kw):
+    with ctx():
+        return fn(*a, **kw)
+
+
 def coll(name, parent=None):
+    name = P(name)
     c = bpy.data.collections.get(name)
     if c is None:
         c = bpy.data.collections.new(name)
-        (parent or bpy.context.scene.collection).children.link(c)
+    par = parent or scene().collection
+    if c.name not in par.children:
+        par.children.link(c)
     return c
 
 
 def clear_coll(name):
+    name = P(name)
     c = bpy.data.collections.get(name)
     if c is None:
         return coll(name)
@@ -30,6 +90,7 @@ def mesh_from(name, V, faces, coll_=None, mats=None, face_mat=None, smooth=True)
     """faces: (n,k) int array (all same arity) or list of index lists."""
     if isinstance(faces, np.ndarray):
         return mesh_from_np(name, V, faces, coll_, mats, face_mat, smooth)
+    name = P(name)
     me = bpy.data.meshes.new(name)
     V = np.asarray(V, np.float64)
     me.from_pydata(V.tolist(), [], [list(f) for f in faces])
@@ -41,7 +102,7 @@ def mesh_from(name, V, faces, coll_=None, mats=None, face_mat=None, smooth=True)
             me.polygons.foreach_set('material_index', np.asarray(face_mat, np.int32))
     me.polygons.foreach_set('use_smooth', np.full(len(me.polygons), smooth, bool))
     o = bpy.data.objects.new(name, me)
-    (coll_ or bpy.context.scene.collection).objects.link(o)
+    (coll_ or scene().collection).objects.link(o)
     return o
 
 
@@ -49,6 +110,7 @@ def mesh_from_np(name, V, F, coll_=None, mats=None, face_mat=None, smooth=True):
     """Fast path for uniform-arity faces via from_pydata-free API."""
     V = np.asarray(V, np.float64)
     F = np.asarray(F, np.int64)
+    name = P(name)
     me = bpy.data.meshes.new(name)
     k = F.shape[1]
     me.vertices.add(len(V))
@@ -65,7 +127,7 @@ def mesh_from_np(name, V, F, coll_=None, mats=None, face_mat=None, smooth=True):
             me.polygons.foreach_set('material_index', np.asarray(face_mat, np.int32))
     me.polygons.foreach_set('use_smooth', np.full(len(me.polygons), smooth, bool))
     o = bpy.data.objects.new(name, me)
-    (coll_ or bpy.context.scene.collection).objects.link(o)
+    (coll_ or scene().collection).objects.link(o)
     return o
 
 
@@ -89,7 +151,12 @@ def set_np(o, V):
 
 
 def apply_mods(o):
-    dg = bpy.context.evaluated_depsgraph_get()
+    if bpy.context.scene == scene():
+        dg = bpy.context.evaluated_depsgraph_get()
+    else:
+        s = scene()
+        with bpy.context.temp_override(scene=s, view_layer=s.view_layers[0]):
+            dg = bpy.context.evaluated_depsgraph_get()
     oe = o.evaluated_get(dg)
     me = bpy.data.meshes.new_from_object(oe, preserve_all_data_layers=True, depsgraph=dg)
     old = o.data
@@ -217,12 +284,16 @@ def join(objs, name=None):
     objs = [o for o in objs if o is not None]
     if not objs:
         return None
+    name = P(name) if name else None
     if len(objs) == 1:
         if name:
             objs[0].name = name
+            objs[0].data.name = name
         return objs[0]
-    ctx = {'active_object': objs[0], 'selected_editable_objects': objs, 'object': objs[0]}
-    with bpy.context.temp_override(**ctx):
+    s = scene()
+    ctx_ = {'scene': s, 'view_layer': s.view_layers[0], 'active_object': objs[0],
+            'selected_editable_objects': objs, 'selected_objects': objs, 'object': objs[0]}
+    with bpy.context.temp_override(**ctx_):
         bpy.ops.object.join()
     o = objs[0]
     if name:

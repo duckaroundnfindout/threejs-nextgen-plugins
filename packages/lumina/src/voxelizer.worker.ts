@@ -22,20 +22,22 @@ interface VoxelExports extends WasmBaseExports {
 }
 
 let wasm: WasmModule<VoxelExports> | null = null;
+let wasmReady: Promise<unknown> | null = null;
 let gen = -1;
 const ctx = self as unknown as DedicatedWorkerGlobalScope;
 
 ctx.onmessage = async (ev: MessageEvent) => {
   const msg = ev.data;
   if (msg.type === 'init') {
-    try {
-      wasm = await loadWasm<VoxelExports>(msg.wasmUrl);
-      ctx.postMessage({ type: 'ready' });
-    } catch (err) {
-      ctx.postMessage({ type: 'error', message: String(err) });
-    }
+    wasmReady = loadWasm<VoxelExports>(msg.wasmUrl).then(
+      (w) => { wasm = w; ctx.postMessage({ type: 'ready' }); },
+      (err) => { ctx.postMessage({ type: 'error', message: String(err) }); },
+    );
     return;
   }
+  // messages that arrive while the module is still loading (e.g. a scene sent right after a
+  // runtime quality switch) wait for it instead of being dropped
+  if (!wasm && wasmReady) await wasmReady;
   if (!wasm) return;
   const e = wasm.exports;
   if (msg.type === 'scene') {

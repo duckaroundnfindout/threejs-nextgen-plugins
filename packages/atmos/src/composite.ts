@@ -299,7 +299,8 @@ float fogOD(float y0, float dy, float dist) {
   float k = uFogFalloff;
   float h0 = max(y0 - uFogHeight, -50.0);
   float base = uFogDensity * exp(-k * h0);
-  float x = k * dy * dist;
+  // clamped: a high camera looking far down would overflow exp(-x) to inf, and inf * 0 is NaN
+  float x = max(k * dy * dist, -40.0);
   float f = abs(x) > 1e-4 ? (1.0 - exp(-x)) / x : 1.0 - 0.5 * x;
   return base * dist * f;
 }

@@ -400,6 +400,11 @@ MAT_TUNE = {
 }
 BUILDERS = (build_glazing, build_front, build_rear, build_extras)
 
+# high-floor (battery) five-seat cabin with an open load area behind the rear bench
+CABIN = dict(x0=1.04, x1=-1.98, floor=0.38, seats=[(-0.12, 0.38, 0.72, 'seat'), (-0.12, -0.38, 0.72, 'seat'),
+                                                   (-1.05, 0.0, 0.74, 'bench')],
+             dash=(0.52, 1.07), drive=1, head=(0.0, -1.70, 0.60), dash_hw=0.80)
+
 
 def wheel_spec():
     from carlib.wheels import WheelSpec

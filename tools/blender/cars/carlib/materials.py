@@ -5,7 +5,7 @@ import bpy
 SPEC = {
     'CarPaint': dict(base=(0.55, 0.02, 0.03), metallic=0.65, rough=0.25, coat=1.0, coat_rough=0.03),
     'CarPaintAccent': dict(base=(0.9, 0.18, 0.02), metallic=0.4, rough=0.3, coat=1.0, coat_rough=0.04),
-    'CarGlass': dict(base=(0.004, 0.005, 0.006), metallic=0.0, rough=0.02, spec=0.5),
+    'CarGlass': dict(base=(0.010, 0.012, 0.014), metallic=0.0, rough=0.02, spec=0.5, alpha=0.42),
     'CarTrim': dict(base=(0.012, 0.012, 0.013), metallic=0.0, rough=0.42),
     'CarChrome': dict(base=(0.9, 0.9, 0.92), metallic=1.0, rough=0.06),
     'CarRubber': dict(base=(0.025, 0.025, 0.026), metallic=0.0, rough=0.82),
@@ -19,7 +19,8 @@ SPEC = {
     'CarLampHousing': dict(base=(0.08, 0.08, 0.085), metallic=1.0, rough=0.18),
     'CarUnderglow': dict(base=(0.1, 0.1, 0.1), metallic=0.0, rough=0.5, emit=(0.1, 0.4, 1.0), strength=6.0),
     'CarPlate': dict(base=(0.045, 0.047, 0.052), metallic=0.0, rough=0.5),
-    'CarInterior': dict(base=(0.012, 0.012, 0.013), metallic=0.0, rough=0.7),
+    'CarHole': dict(base=(1.0, 0.0, 1.0), metallic=0.0, rough=0.5),   # build-time only, never exported
+    'CarInterior': dict(base=(0.035, 0.034, 0.033), metallic=0.0, rough=0.75),
 }
 
 
@@ -29,9 +30,9 @@ _TUNED = {}
 def get(name, paint=None):
     s = dict(SPEC[name])
     s.update(_TUNED.get(name, {}))
-    m = bpy.data.materials.get(name)
+    m = bpy.data.materials.get('car_' + name)
     if m is None:
-        m = bpy.data.materials.new(name)
+        m = bpy.data.materials.new('car_' + name)
     m.use_nodes = True
     nt = m.node_tree
     b = nt.nodes.get('Principled BSDF')
@@ -53,7 +54,13 @@ def get(name, paint=None):
         b.inputs['Emission Strength'].default_value = s['strength']
     else:
         b.inputs['Emission Strength'].default_value = 0.0
-    m.diffuse_color = (*base, 1)
+    b.inputs['Alpha'].default_value = s.get('alpha', 1.0)
+    if 'alpha' in s:
+        try:
+            m.surface_render_method = 'BLENDED'
+        except Exception:
+            pass
+    m.diffuse_color = (*base, s.get('alpha', 1.0))
     return m
 
 
@@ -75,7 +82,7 @@ def set_paint(rgb):
 
 def set_lights(on=True, scale=1.0):
     for n in ('CarHeadlight', 'CarDRL', 'CarTaillight', 'CarUnderglow'):
-        m = bpy.data.materials.get(n)
+        m = bpy.data.materials.get('car_' + n)
         if m:
             m.node_tree.nodes['Principled BSDF'].inputs['Emission Strength'].default_value = (SPEC[n]['strength'] * scale if on else 0.0)
 

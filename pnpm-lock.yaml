@@ -41,6 +41,9 @@ importers:
       '@threejs-nextgen/strata':
         specifier: workspace:*
         version: link:../../packages/strata
+      '@threejs-nextgen/verdant':
+        specifier: workspace:*
+        version: link:../../packages/verdant
       lil-gui:
         specifier: ^0.21.0
         version: 0.21.0
@@ -130,6 +133,19 @@ importers:
         version: 0.187.0
 
   packages/strata:
+    dependencies:
+      '@threejs-nextgen/core':
+        specifier: workspace:*
+        version: link:../core
+    devDependencies:
+      '@types/three':
+        specifier: ^0.187.0
+        version: 0.187.0
+      three:
+        specifier: ^0.187.0
+        version: 0.187.0
+
+  packages/verdant:
     dependencies:
       '@threejs-nextgen/core':
         specifier: workspace:*

@@ -75,7 +75,7 @@ Demo: `apps/demo/horde.html` (`src/horde/main.ts`). URL parameters: `count=50000
   prepass (`userData.nextgenDepthMaterial`) use the same patch.
 - `castShadow` is per LOD. By default the coarsest LOD does not cast shadows.
 
-### 3. Simulation + culling (Rust → `wasm/horde.wasm`, `simd128`, 160 KiB)
+### 3. Simulation + culling (Rust → `wasm/horde.wasm`, `simd128`, 162 KiB)
 - Agent state is SoA in WASM memory. Despawn is a swap-remove, and IDs stay stable.
 - **Steering**:
   - Behaviours: `idle`, `wander`, `goal` (seek/arrive), `flow` (shared Dijkstra flow fields to a few
@@ -101,7 +101,10 @@ Demo: `apps/demo/horde.html` (`src/horde/main.ts`). URL parameters: `count=50000
   - The frustum test runs 4 agents at a time and is **extruded along the sun direction**
     (`shadowLength`), so off-screen agents whose shadows reach the view still cast them.
   - It is followed by a max-distance test and distance LOD with hysteresis (`lodHysteresis`, `lodScale`).
-  - Survivors are compacted straight into the per-LOD instance buffers.
+  - Survivors are compacted straight into the per-LOD instance buffers. A parallel buffer
+    (`crowd_prev_out`) receives each survivor's *previous* record (last cull's interpolated
+    transform and animation state, or the current one if it was not drawn last cull / was
+    teleported), in the same compacted order, for motion vectors.
 - **Picking**: ray against vertical capsules at interpolated positions.
 
 ### 4. Automatic LODs (`simplifyGeometry`, Rust quadric simplifier)
@@ -115,6 +118,15 @@ Demo: `apps/demo/horde.html` (`src/horde/main.ts`). URL parameters: `count=50000
 - RobotExpressive goes from **3237 to 1293, 453 and 160** triangles; Fox goes from **576 to 230 and 122**.
   - Baking plus simplifying both characters takes about 70 ms at startup.
 
+### 4b. Motion vectors
+Each crowd mesh carries a core `VelocityProvider` (`userData.nextgenVelocity`) whose vertex shader
+(`SKIN_VELOCITY_VERT`) skins the vertex twice: current record + pose, previous record + pose. With
+Lens (or any effect with `needsVelocity`) every walking agent therefore gets exact per-vertex
+vectors, including limb motion; previously crowds had camera-only vectors and left short trails
+under TAA. The previous-record range is uploaded only on frames the velocity buffer actually draws
+the crowd (32 bytes per visible agent). Disable with `crowd.motionVectors = false` (the potato
+quality tier does).
+
 ### 5. `HordeInstances` (static props / foliage)
 - `horde.createInstances(geometry, material, { capacity, lods, lodDistances, maxDistance, wind, castShadow })`
   creates an instance set. Add instances with `add({ position, yaw, scale, tint, phase })`.
@@ -126,7 +138,9 @@ Demo: `apps/demo/horde.html` (`src/horde/main.ts`). URL parameters: `count=50000
 ## API reference (short)
 | | |
 |---|---|
-| `Horde.create({ renderer?, wasmUrl? })` | loads the shared WASM instance (one per page) |
+| `Horde.create({ renderer?, wasmUrl?, pipeline? })` | loads the shared WASM instance (one per page); `pipeline` registers the Horde with `pipeline.registerScalable` so `autoQuality` / `setQualityTier` reach it |
+| `horde.setQualityTier(tier)`, `horde.qualityTier`, `HORDE_TIERS` | potato/low/medium/high/ultra: `lodScale` ×0.45/0.65/0.85/1/1.25, `shadowLength` ×0/0.5/1/1/1, motion vectors off on potato; applied on top of the values you set and to crowds/instances created later |
+| `crowd.motionVectors` | default `true`; per-vertex motion vectors through core's velocity buffer |
 | `horde.createArchetype(gltf, opts)` | opts: `height`, `clips`, `fps`, `rotateY`, `tint`, `lods` (1–4), `lodLevels`, `lodDistances`, `castShadow`, `locomotion {idle, walk, run, walkSpeed, runSpeed}`, `actions [{clip, loop, min, max, weight}]`, `radius`, `precision`, `material(m, part)` hook |
 | `horde.createCrowd(archetypes, { capacity, bounds, cellSize, flowCellSize, simRate, substeps })` | up to 8 archetypes per crowd |
 | `crowd.spawn({ position, heading, tint, scale, archetype, speed, radius, behavior })` → id | `despawn`, `teleport`, `warpToGoal`, `setBehavior`, `setGoal(id, p, flowField?)`, `play(id, clip, {fade, loop, rate, duration})`, `stop`, `lookAt`, `setTint`, `setHighlight`, `setSpeed`, `getPosition`, `getBehavior`, `archetypeOf` |
@@ -138,6 +152,8 @@ Demo: `apps/demo/horde.html` (`src/horde/main.ts`). URL parameters: `count=50000
 | `horde.debugView = 'lod'` | LOD colour view |
 
 ## Integration with the other plugins
+- **Lens / core velocity**: crowds write exact motion vectors (see 4b). `HordeInstances` wind sway is
+  not tracked (camera-only vectors for swaying foliage).
 - **NextGenPipeline**: works out of the box. The pipeline's G-buffer patch chains on top of the Horde patch.
   - Each crowd mesh sets `userData.nextgenDepthMaterial`, so depth-prepass effects (SSAO, Lumina) see
     skinned, instanced, animated depth. Tested with a forced prepass (`?prepass=1`).
@@ -195,6 +211,7 @@ Implemented:
 - picking;
 - the automatic LOD simplifier;
 - `HordeInstances` with wind;
+- per-vertex motion vectors (previous record + previous pose from WASM) and quality tiers;
 - the demo, with GUI, URL parameters, HUD, naive A/B, frozen-cull view and click-to-wave.
 
 Not implemented:

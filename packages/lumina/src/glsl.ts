@@ -10,6 +10,7 @@
  */
 import { GLSL_COMMON } from '@threejs-nextgen/core';
 import { BITS_CHUNK, LIGHT_EVAL_CHUNK, LIGHT_TEXELS, LIGHT_UNIFORMS, MAX_LIGHTS, TILE_READ_CHUNK, TILE_SIZE, TILE_WORDS } from './lights-glsl';
+import { OCC_CHUNK, OCC_TILE_LOOP_BEGIN, OCC_TILE_LOOP_END, OCC_UNIFORMS } from './occluders-glsl';
 
 export const MAX_CASCADES = 4;
 export const MAX_PROXIES = 16;
@@ -440,6 +441,10 @@ uniform float uContactOn;
 uniform float uContactLen;
 uniform float uNormalBias;
 uniform float uStartBias;
+uniform int uOccMask;
+${OCC_UNIFORMS}
+${BITS_CHUNK}
+${OCC_CHUNK}
 out vec4 fragColor;
 
 float contactShadow(vec3 P, vec3 N, vec3 L, float jitter) {
@@ -488,6 +493,16 @@ void main() {
     float j = ign(gl_FragCoord.xy, 0.0);
     s = min(s, contactShadow(Pv, Nv, Lv, j));
   }
+  // analytic dynamic occluders (characters, cars): cone-vs-capsule / box soft shadows
+  if (uOccCount > 0 && (uOccMask & 2) != 0 && s > 0.0) {
+    ivec2 fp = ivec2(vUv * uRes);   // full-res pixel (the mask may be half res)
+    vec3 Po = toWorld(Pv) + dirToWorld(Nv) * 0.02;
+    float tanA = uSunTan * uOccSoftness;
+${OCC_TILE_LOOP_BEGIN}
+        Occ o = occGet(occI);
+        if ((o.flags & 2) != 0) s *= occVis(o, Po, uSunDir, uOccSunLen, tanA);
+${OCC_TILE_LOOP_END}
+  }
   fragColor = vec4(s, s, s, 1.0);
 }`;
 }
@@ -514,10 +529,10 @@ void main() {
 // ---------------------------------------------------------------------------------------------
 // Screen-space GI + AO with visibility bitmasks; free sectors are filled from the world volume.
 // ---------------------------------------------------------------------------------------------
-export function ssgiFrag(numCascades: number, slices: number, steps: number): string {
+export function ssgiFrag(numCascades: number, slices: number, steps: number, traceSteps = 32): string {
   return /* glsl */ `
 #define SHADOW_STEPS 1
-#define TRACE_STEPS 32
+#define TRACE_STEPS ${traceSteps}
 ${VIEW_CHUNK}
 ${numCascades > 0 ? worldChunk(numCascades) : `uniform vec3 uSkyZenith;\nuniform vec3 uSkyHorizon;\nuniform vec3 uSkyGround;\nvec3 lSky(vec3 d){ return mix(uSkyHorizon, uSkyZenith, clamp(d.y,0.0,1.0)); }`}
 uniform sampler2D tGB;        // half-res (linZ, normal)
@@ -676,6 +691,9 @@ uniform vec2 uHalfRes;
 uniform float uMaxAge;
 uniform float uClamp;
 uniform float uReset;
+uniform sampler2D tVel;     // shared motion vectors (ctx.velocityTexture), when present
+uniform float uVelOn;
+uniform float uReject;      // 1 = variance-guided history restart
 layout(location = 0) out vec4 outColor;
 layout(location = 1) out vec4 outAge;
 
@@ -690,6 +708,13 @@ void main() {
   vec4 pc = uPrevVP * vec4(Pw, 1.0);
   vec2 puv = pc.xy / pc.w * 0.5 + 0.5;
   float pz = pc.w;
+  // moving objects: camera reprojection lands on whatever was behind them last frame; follow the
+  // object's own motion vector (and keep its history short: its lighting changes as it moves)
+  float maxAge = uMaxAge;
+  if (uVelOn > 0.5) {
+    vec4 vel = texelFetch(tVel, min(hp * 2, ivec2(uRes) - 1), 0);
+    if (vel.w > 0.5) { puv = uv - vel.xy; pz = vel.z; maxAge = min(maxAge, 6.0); }
+  }
   vec4 hist = vec4(0.0);
   float age = 0.0;
   float wsum = 0.0;
@@ -720,9 +745,13 @@ void main() {
   }
   m1 /= 9.0; m2 /= 9.0;
   vec4 sigma = sqrt(max(m2 - m1 * m1, 0.0));
-  hist = clamp(hist, m1 - uClamp * sigma, m1 + uClamp * sigma);
-  age = min(age + 1.0, uMaxAge);
-  outColor = mix(hist, cur, 1.0 / age);
+  vec4 histC = clamp(hist, m1 - uClamp * sigma, m1 + uClamp * sigma);
+  // variance-guided response: history that had to be clamped far (moving shadows / lights,
+  // disocclusions the depth test missed) is mostly stale, so restart its accumulation
+  vec4 off = abs(hist - histC) / max(sigma, 0.02 * abs(m1) + 1e-4);
+  float stale = uReject * smoothstep(0.5, 2.0, max(max(off.x, off.y), max(off.z, off.w)));
+  age = min(age + 1.0, mix(maxAge, 3.0, stale));
+  outColor = mix(histC, cur, 1.0 / age);
   outAge = vec4(age);
 }`;
 
@@ -780,6 +809,14 @@ vec4 upsampleHalf(sampler2D tex, sampler2D gb, vec2 halfRes, vec2 fragPx, float 
   }
   return acc / max(wsum, 1e-5);
 }
+// Jimenez et al. 2016 (GTAO): occlusion as seen through several bounces off surfaces of this
+// albedo; bright materials lose less light in their creases, and the lost light is tinted.
+vec3 aoMultiBounce(float v, vec3 albedo) {
+  vec3 a = 2.0404 * albedo - 0.3324;
+  vec3 b = -4.7951 * albedo + 0.6417;
+  vec3 c = 2.7552 * albedo + 0.6903;
+  return max(vec3(v), ((v * a + b) * v + c) * v);
+}
 vec2 envBRDFApprox(float NoV, float r) {
   const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
   const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
@@ -816,6 +853,8 @@ uniform float uLightsOn;
 uniform float uLightShadowOn;
 uniform float uLightIntensity;
 uniform int uLightDebug;      // 1: output local lights only
+uniform sampler2D tOccOut;
+uniform float uOccOn;
 out vec4 fragColor;
 void main() {
   ivec2 fp = ivec2(gl_FragCoord.xy);
@@ -828,6 +867,9 @@ void main() {
   float z = linearizeDepth(d, uNear, uFar);
   vec3 P = viewFromLinear(gl_FragCoord.xy * uInvRes, z);
   vec3 outc = hdr.rgb;
+  // dynamic occluders (half-res OCC pass): x = contact AO, y = local-light visibility ratio
+  vec2 occ = uOccOn > 0.5 ? upsampleHalf(tOccOut, tGB, uHalfRes, gl_FragCoord.xy, z, N).xy : vec2(1.0);
+  float occA = occ.x;
   if (uIndirectOn > 0.5) {
     vec4 gi = upsampleHalf(tGI, tGB, uHalfRes, gl_FragCoord.xy, z, N);
     float NoV = clamp(dot(N, normalize(-P)), 0.0, 1.0);
@@ -837,10 +879,10 @@ void main() {
     float ao = uAOOn > 0.5 ? mix(1.0, gi.a, uAOIntensity) : 1.0;
     vec3 irr;
     if (uGIOn > 0.5) {
-      irr = gi.rgb * uGIIntensity * mix(1.0, ao, uAOOnGI);
+      irr = gi.rgb * uGIIntensity * aoMultiBounce(mix(1.0, ao, uAOOnGI) * occA, am.rgb);
     } else {
       vec3 Nw = dirToWorld(N);
-      irr = (uAmbient + mix(uHemiGround, uHemiSky, Nw.y * 0.5 + 0.5)) * ao;
+      irr = (uAmbient + mix(uHemiGround, uHemiSky, Nw.y * 0.5 + 0.5)) * aoMultiBounce(ao * occA, am.rgb);
     }
     outc += diffAlbedo * irr;
   }
@@ -870,9 +912,94 @@ void main() {
       }
     }
     vec3 vis = uLightShadowOn > 0.5 ? upsampleHalf(tVis, tGB, uHalfRes, gl_FragCoord.xy, z, N).rgb : vec3(1.0);
-    lights *= vis * uLightIntensity;
+    lights *= vis * (occ.y * uLightIntensity);
   }
-  fragColor = uLightDebug == 1 ? vec4(lights, 1.0) : vec4(outc + lights, hdr.a);
+  fragColor = uLightDebug == 1 ? vec4(lights, occA) : vec4(outc + lights, occA);
+}`;
+
+// ---------------------------------------------------------------------------------------------
+// Dynamic occluders, half res, noise-free (no temporal pass): x = contact AO of the analytic
+// occluders; y = deterministic visibility ratio of the local lights: the two lights with the largest
+// diffuse irradiance at the pixel get cone-traced occluder shadows, weighted against the sum of all
+// lights in the tile (the full-res composite multiplies its exact light sum by it).
+// ---------------------------------------------------------------------------------------------
+export const OCC_PASS_FRAG = /* glsl */ `
+${VIEW_CHUNK}
+${LIGHT_UNIFORMS}
+${LIGHT_EVAL_CHUNK}
+${BITS_CHUNK}
+${TILE_READ_CHUNK}
+${OCC_UNIFORMS}
+${OCC_CHUNK}
+uniform sampler2D tGB;
+uniform int uOccMask;
+uniform float uLightsOn;
+out vec4 fragColor;
+void main() {
+  ivec2 hp = ivec2(gl_FragCoord.xy);
+  vec4 g = texelFetch(tGB, hp, 0);
+  if (g.x <= 0.0) { fragColor = vec4(1.0); return; }
+  ivec2 fp = min(hp * 2, ivec2(uRes) - 1);
+  vec2 uv = (vec2(fp) + 0.5) * uInvRes;
+  vec3 Pw = toWorld(viewFromLinear(uv, g.x));
+  vec3 Nw = normalize(dirToWorld(g.yzw));
+  float occA = 1.0;
+  bool near = false;
+${OCC_TILE_LOOP_BEGIN}
+        Occ o = occGet(occI);
+        float dc = length(Pw - o.c) - o.R;
+        if ((o.flags & uOccMask & 1) != 0 && dc < uOccAODist) occA *= 1.0 - occOcclusion(o, Pw, Nw);
+        if ((o.flags & uOccMask & 4) != 0 && dc < uOccLightLen) near = true;
+${OCC_TILE_LOOP_END}
+  occA = mix(1.0, occA, uOccAOIntensity);
+  float ratio = 1.0;
+  if (near && uLightsOn > 0.5) {
+    ivec2 tile = fp / ${TILE_SIZE};
+    uvec4 w0 = texelFetch(tTiles0, tile, 0);
+    uvec4 w1 = texelFetch(tTiles1, tile, 0);
+    float sum = 0.0, f0 = 0.0, f1 = 0.0;
+    int i0 = -1, i1 = -1;
+    for (int k = 0; k < ${TILE_WORDS * 4}; k++) {
+      uint bits = lTileWord(w0, w1, k);
+      for (int j = 0; j < 32; j++) {
+        if (bits == 0u) break;
+        int b = lLowestBit(bits);
+        bits &= bits - 1u;
+        int i = k * 32 + b;
+        LLight Lt = lFetchLight(tLights, i);
+        if (Lt.diffMul <= 0.0) continue;
+        vec3 dI, sI;
+        lEval(Lt, Pw, Nw, Nw, Nw, 1.0, vec3(0.04), false, tLTC1, tLTC2, dI, sI);
+        float f = dot(dI, vec3(0.2126, 0.7152, 0.0722)) * Lt.diffMul;
+        if (f <= 0.0) continue;
+        sum += f;
+        if ((Lt.flags & 1) == 0) continue;
+        if (f > f0) { f1 = f0; i1 = i0; f0 = f; i0 = i; } else if (f > f1) { f1 = f; i1 = i; }
+      }
+    }
+    float lost = 0.0;
+    vec3 Po = Pw + Nw * 0.02;
+    for (int t = 0; t < 2; t++) {
+      int li = t == 0 ? i0 : i1;
+      if (li < 0) break;
+      LLight Lt = lFetchLight(tLights, li);
+      float sz;
+      vec3 Tl = lShadowTarget(Lt, Pw, sz);
+      vec3 Ld = Tl - Pw;
+      float D = length(Ld);
+      Ld /= max(D, 1e-4);
+      float tanA = clamp(sz / max(D, 1e-3) * uOccSoftness, 0.005, 0.8);
+      float maxT = min(D - sz, uOccLightLen);
+      float ov = 1.0;
+${OCC_TILE_LOOP_BEGIN}
+          Occ o = occGet(occI);
+          if ((o.flags & 4) != 0 && length(Pw - o.c) - o.R < uOccLightLen) ov *= occVis(o, Po, Ld, maxT, tanA);
+${OCC_TILE_LOOP_END}
+      lost += (t == 0 ? f0 : f1) * (1.0 - ov);
+    }
+    ratio = sum > 0.0 ? clamp(1.0 - lost / sum, 0.0, 1.0) : 1.0;
+  }
+  fragColor = vec4(occA, ratio, 1.0, 1.0);
 }`;
 
 // ---------------------------------------------------------------------------------------------
@@ -1137,6 +1264,12 @@ uniform vec3 uAmbient;
 uniform vec3 uHemiSky;
 uniform vec3 uHemiGround;
 uniform int uDebug;
+uniform float uReflProbe;     // 1: reflections = environment probe only (no traced buffer)
+uniform samplerCube tEnv;
+uniform float uEnvOn;
+uniform float uEnvMaxLod;
+uniform float uEnvFlip;
+uniform float uEnvIntensity;
 out vec4 fragColor;
 void main() {
   ivec2 fp = ivec2(gl_FragCoord.xy);
@@ -1151,12 +1284,23 @@ void main() {
   vec3 spec = vec3(0.0);
   if (surf && uReflOn > 0.5 && nr.a <= uMaxRough) {
     vec4 am = texelFetch(tAlbedo, fp, 0);
-    vec4 r = uReflHalf > 0.5 ? upsampleHalf(tRefl, tGB, uHalfRes, gl_FragCoord.xy, z, N) : texelFetch(tRefl, fp, 0);
     vec3 P = viewFromLinear(gl_FragCoord.xy * uInvRes, z);
+    vec4 r;
+    if (uReflProbe > 0.5) {
+      vec3 Rw = reflect(normalize(dirToWorld(P)), dirToWorld(N));
+      float lod = uEnvMaxLod * (1.0 - (1.0 - nr.a) * (1.0 - nr.a));
+      r = vec4(uEnvOn > 0.5 ? textureLod(tEnv, vec3(uEnvFlip * Rw.x, Rw.yz), lod).rgb * uEnvIntensity
+        : uAmbient + mix(uHemiGround, uHemiSky, Rw.y * 0.5 + 0.5), 1.0);
+      // a reflection ray leaving into the floor / walls sees the (dimmer) diffuse GI, not the sky
+      // occluded places see nearby geometry, not the probe's distant view: lean on the diffuse GI
+      r.rgb = mix(r.rgb, gi.rgb, (1.0 - gi.a * lit.a) * 0.7);
+    } else {
+      r = uReflHalf > 0.5 ? upsampleHalf(tRefl, tGB, uHalfRes, gl_FragCoord.xy, z, N) : texelFetch(tRefl, fp, 0);
+    }
     float NoV = clamp(dot(N, normalize(-P)), 0.0, 1.0);
     vec2 ab = envBRDFApprox(NoV, nr.a);
     vec3 F0 = mix(vec3(0.04), am.rgb, am.a);
-    float ao = uAOOn > 0.5 ? gi.a : 1.0;
+    float ao = (uAOOn > 0.5 ? gi.a : 1.0) * lit.a;
     float so = clamp(pow(NoV + ao, exp2(-16.0 * nr.a - 1.0)) - 1.0 + ao, 0.0, 1.0);
     float fade = 1.0 - smoothstep(uMaxRough * 0.8, uMaxRough, nr.a);
     spec = (F0 * ab.x + ab.y) * so * fade * uReflIntensity;
@@ -1166,7 +1310,7 @@ void main() {
     refl = mix(r.rgb, roughL, smoothstep(0.35, 0.68, nr.a));
   }
   vec3 outc = lit.rgb + refl * spec;
-  if (uDebug == 1) outc = surf ? vec3(gi.a) : vec3(1.0);                       // ao
+  if (uDebug == 1) outc = surf ? vec3((uAOOn > 0.5 ? gi.a : 1.0) * lit.a) : vec3(1.0); // ao (incl. occluders)
   else if (uDebug == 2) outc = surf ? gi.rgb : vec3(0.0);                      // indirect diffuse
   else if (uDebug == 3) outc = refl * spec;                                     // reflections
   else if (uDebug == 4) outc = vec3(texture(tMask, gl_FragCoord.xy * uInvRes).r); // shadow mask
@@ -1233,6 +1377,9 @@ uniform vec2 uReflRes;
 uniform float uHalf;
 uniform float uReset;
 uniform float uBlend;
+uniform sampler2D tVel;
+uniform float uVelOn;
+uniform float uReject;
 out vec4 fragColor;
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
@@ -1248,6 +1395,12 @@ void main() {
   vec3 X = mix(Pw + Vw * min(cur.a, 200.0), Pw, smoothstep(0.08, 0.3, rough));
   vec4 pc = uPrevVP * vec4(X, 1.0);
   vec2 puv = pc.xy / pc.w * 0.5 + 0.5;
+  float blend = uBlend;
+  if (uVelOn > 0.5) {
+    // a moving reflector (car paint): its reflection slides with the surface, not the virtual image
+    vec4 vel = texelFetch(tVel, fp, 0);
+    if (vel.w > 0.5) { puv = uv - vel.xy; blend = max(blend, 0.5); }
+  }
   if (pc.w <= 0.0 || any(lessThan(puv, vec2(0.0))) || any(greaterThan(puv, vec2(1.0)))) { fragColor = cur; return; }
   vec3 mn = cur.rgb, mx = cur.rgb;
   for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
@@ -1259,7 +1412,14 @@ void main() {
   vec4 h = texture(tHist, puv);
   if (h.a <= 0.0) { fragColor = cur; return; }
   vec3 hc = clamp(h.rgb, mn, mx);
-  fragColor = vec4(mix(hc, cur.rgb, uBlend), cur.a);
+  // the reflected hit moved a lot (object passing through the reflection): trust the new frame
+  float hd = abs(h.a - cur.a) / max(cur.a, 0.5);
+  blend = mix(blend, 1.0, uReject * smoothstep(0.3, 1.0, hd) * (1.0 - smoothstep(0.3, 0.6, rough)));
+  // and history far outside the neighbourhood box is stale, not just noisy
+  vec3 ext = max(mx - mn, vec3(1e-3) + 0.05 * mx);
+  float off = max(max(abs(h.r - hc.r) / ext.r, abs(h.g - hc.g) / ext.g), abs(h.b - hc.b) / ext.b);
+  blend = mix(blend, 1.0, uReject * 0.6 * smoothstep(0.25, 1.0, off));
+  fragColor = vec4(mix(hc, cur.rgb, blend), cur.a);
 }`;
 
 // ---------------------------------------------------------------------------------------------
@@ -1288,14 +1448,17 @@ uniform float uShadowOn;
 uniform float uWorldOn;
 uniform float uContactOn;
 uniform float uContactLen;
+uniform float uSSLen;
 uniform float uSoftness;
 out vec4 fragColor;
 
+// screen-space shadow ray from the receiver towards the light: denser near the receiver (contact),
+// it also catches thin visible geometry far from it that the voxels miss
 float contactLocal(vec3 Pv, vec3 Nv, vec3 Ldv, float len, float jitter) {
   vec3 ro = Pv + Nv * (0.004 * -Pv.z);
   for (int i = 0; i < ${contactSteps}; i++) {
     float t = (float(i) + jitter) / float(${contactSteps});
-    vec3 p = ro + Ldv * (t * len);
+    vec3 p = ro + Ldv * (t * t * len);
     vec4 c = uProj * vec4(p, 1.0);
     vec2 uv = c.xy / c.w * 0.5 + 0.5;
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) break;
@@ -1315,8 +1478,9 @@ float lightVis(int i, vec3 P, vec3 N, vec3 Pv, vec3 Nv, float jitter) {
   float D = length(Lv);
   vec3 dir = Lv / max(D, 1e-4);
   float s = 1.0;
+  bool dfLight = (Lt.flags & 1) != 0;
 #if ${numCascades} > 0
-  if (uWorldOn > 0.5) {
+  if (dfLight && uWorldOn > 0.5) {
     int ct = lCascade(T);
     float vt = ct >= 0 ? uCasMin[ct].w : 2.0 * uCasMin[NUM_CASCADES - 1].w;
     float tanA = clamp(size / max(D, 1e-3) * uSoftness, 0.01, 0.8);
@@ -1325,7 +1489,9 @@ float lightVis(int i, vec3 P, vec3 N, vec3 Pv, vec3 Nv, float jitter) {
 #endif
   if (uContactOn > 0.5 && s > 0.0) {
     vec3 Ldv = normalize(dirToView(dir));
-    s = min(s, contactLocal(Pv, Nv, Ldv, min(uContactLen, max(D - size, 0.0)), jitter));
+    // stop short of the light (its own emitter / housing is in the depth buffer)
+    float len = min(max(uContactLen, uSSLen), max(D - 1.5 * size - 0.05, 0.0));
+    s = min(s, contactLocal(Pv, Nv, Ldv, len, jitter));
   }
   return s;
 }
@@ -1371,7 +1537,7 @@ void main() {
       float f = dot(c, vec3(0.2126, 0.7152, 0.0722));
       if (f <= 0.0) continue;
       sumC += c;
-      if ((Lt.flags & 1) == 0) { exactC += c; continue; }
+      if ((Lt.flags & 9) == 0) { exactC += c; continue; }
       seed = seed * 747796405u + 2891336453u;
       float u = float(seed >> 8u) * (1.0 / 16777216.0);
 ${deterministicMax ? `      if (f > maxF) {

@@ -22,7 +22,7 @@ import {
 } from 'three';
 import type { Data3DTexture, Texture, WebGLRenderer } from 'three';
 import { FullscreenPass } from '@threejs-nextgen/core';
-import type { Effect, FrameContext, NextGenPipeline } from '@threejs-nextgen/core';
+import type { Effect, FrameContext, NextGenPipeline, QualityScalable, QualityTier } from '@threejs-nextgen/core';
 import {
   AE_ADAPT_FRAG,
   AE_LUM_FRAG,
@@ -30,6 +30,7 @@ import {
   DOF_COMPOSITE_FRAG,
   DOF_GATHER_FRAG,
   DOF_PREFILTER_FRAG,
+  DEBUG_FRAG,
   FINAL_FRAG,
   FINISH_FRAG,
   FOCUS_FRAG,
@@ -40,7 +41,6 @@ import {
   TAA_FRAG,
   TILEMAX_FRAG,
 } from './shaders';
-import { VelocityPass } from './velocity';
 import { MIP_BIAS, patchMipBias } from './mipbias';
 import { GpuTimer } from './gputimer';
 
@@ -62,6 +62,11 @@ export interface LensTaaSettings {
   enabled: boolean;
   /** RCAS sharpening strength 0..1 applied to the output (never fed back into history). */
   sharpness: number;
+  /**
+   * Extra RCAS strength per unit of upscale ratio above 1 (an upscaled image lacks more
+   * pixel-level energy): effective = min(1, sharpness + upscaleSharpening x (output/internal - 1)).
+   */
+  upscaleSharpening: number;
   /** Max accumulated history weight (~frames of accumulation at native res). */
   maxWeight: number;
   /** Variance clip box size (in sigmas) when static; 1.0 while moving. */
@@ -74,8 +79,21 @@ export interface LensTaaSettings {
   reactive: number;
   /** Depth-based disocclusion rejection strength 0..1. */
   disocclusion: number;
-  /** Per-object motion vectors for rigid objects that moved. */
+  /**
+   * Per-object motion vectors (moving meshes, instances, skinned meshes, Horde crowds). Forwards
+   * to the pipeline's shared `pipeline.velocity.objectMotion`.
+   */
   objectMotion: boolean;
+  /**
+   * Reconstruction kernel sharpness (>= 1). 1 = the classic Blackman-Harris-like Gaussian
+   * (sigma ~0.47 px, soft); higher converges towards a box filter (native-sharp). Default 2.
+   */
+  kernelSharpness: number;
+  /**
+   * Cheaper resolve for low-end GPUs: no thin-feature locks, no anti-flicker, bilinear history
+   * fetch (1 tap instead of 5). Set by the 'potato' / 'low' quality tiers.
+   */
+  lowQuality: boolean;
   /** Jitter sequence length; 0 = auto (8 at native, 8 x upscale^2 up to 32). */
   phases: number;
   /** Thin-feature lock: ridge contrast threshold (lower = more locks). 0 disables locks. */
@@ -239,20 +257,34 @@ function whiteBalance(temperature: number, tint: number, out: Matrix3, tmp: Matr
 // Lens
 // ---------------------------------------------------------------------------------------------
 
-export class Lens {
+/**
+ * What each quality tier sets (`lens.setQualityTier`, driven by `pipeline.autoQuality()`).
+ * Render scale is NOT part of a Lens tier: the governor drives `pipeline.renderScale` itself.
+ */
+export const LENS_TIERS: Record<QualityTier, { lowQualityTaa: boolean; dofSamples: number; mbSamples: number; streak: boolean }> = {
+  potato: { lowQualityTaa: true, dofSamples: 16, mbSamples: 4, streak: false },
+  low: { lowQualityTaa: true, dofSamples: 28, mbSamples: 6, streak: false },
+  medium: { lowQualityTaa: false, dofSamples: 40, mbSamples: 8, streak: true },
+  high: { lowQualityTaa: false, dofSamples: 56, mbSamples: 10, streak: true },
+  ultra: { lowQualityTaa: false, dofSamples: 72, mbSamples: 12, streak: true },
+};
+
+export class Lens implements QualityScalable {
   readonly pipeline: NextGenPipeline;
   readonly main: LensMainEffect;
   readonly finish: LensFinishEffect;
   readonly timer: GpuTimer;
   /** Master switch (both effects). */
   enabled = true;
+  /** Debug visualisation written to the output instead of the image. */
+  debugView: 'none' | 'velocity' | 'reactive' | 'trust' = 'none';
   /** Post effects that must run after Lens (output resolution). */
   before: string[];
 
   readonly taa: LensTaaSettings = {
-    enabled: true, sharpness: 0.25, maxWeight: 12, clipGamma: 1.25, antiFlicker: 1.5,
-    specularClip: 1, reactive: 1, disocclusion: 1, objectMotion: true, phases: 0,
-    lockThreshold: 0.12, lockFrames: 16, mipBias: -0.5,
+    enabled: true, sharpness: 0.6, upscaleSharpening: 0.8, maxWeight: 12, clipGamma: 1.25, antiFlicker: 1.5,
+    specularClip: 1, reactive: 1, disocclusion: 1, objectMotion: true, lowQuality: false, phases: 0,
+    lockThreshold: 0.12, lockFrames: 16, mipBias: -0.5, kernelSharpness: 2,
   };
   readonly dof: LensDofSettings = {
     enabled: false, autofocus: true, focusPoint: new Vector2(0.5, 0.5), focusDistance: 10, focusSpeed: 6,
@@ -273,6 +305,8 @@ export class Lens {
   readonly stats: LensStats = { renderScale: 1, internal: '', output: '', phases: 0, movingObjects: 0, gpu: {}, taaMs: 0, cameraMs: 0 };
 
   private _quality: LensQuality = 'native';
+  private _tier: QualityTier | null = null;
+  private streakAllowed = true;
   private readonly copyStat = (v: number, k: string): void => { this.stats.gpu[k] = Math.round(v * 1000) / 1000; };
   private lastLen = -1;
 
@@ -281,6 +315,11 @@ export class Lens {
     this.before = options.before ?? ['atmos.bloom'];
     this.timer = new GpuTimer(pipeline.renderer);
     this.timer.enabled = options.timers ?? true;
+    Object.defineProperty(this.taa, 'objectMotion', {
+      enumerable: true,
+      get: () => pipeline.velocity.objectMotion,
+      set: (v: boolean) => { pipeline.velocity.objectMotion = v; },
+    });
     this.taa.enabled = options.taa ?? true;
     this.dof.enabled = options.dof ?? false;
     this.motionBlur.enabled = options.motionBlur ?? false;
@@ -320,6 +359,25 @@ export class Lens {
     this.pipeline.targetFps = fps;
     this.quality = this._quality;
   }
+
+  /** Current quality tier (null until one was applied). */
+  get qualityTier(): QualityTier | null { return this._tier; }
+
+  /**
+   * QualityScalable (see LENS_TIERS): cheaper TAA resolve and fewer DoF / motion-blur samples on
+   * low tiers, anamorphic streak suppressed on 'potato' / 'low' (the user value is kept).
+   */
+  setQualityTier(tier: QualityTier): void {
+    this._tier = tier;
+    const t = LENS_TIERS[tier];
+    this.taa.lowQuality = t.lowQualityTaa;
+    this.dof.samples = t.dofSamples;
+    this.motionBlur.samples = t.mbSamples;
+    this.streakAllowed = t.streak;
+  }
+
+  /** `film.streak` after quality-tier gating. */
+  get effectiveStreak(): number { return this.streakAllowed ? this.film.streak : 0; }
 
   /** Drop all temporal history (camera cuts, teleports). */
   reset(): void {
@@ -380,9 +438,10 @@ export class LensMainEffect implements Effect {
   readonly name = 'lens';
   readonly upscaler = true;
   needsReset = true;
+  /** Coverage kernel width factor when upscaling (internal tuning). */
+  coverageScale = 1;
 
   private readonly lens: Lens;
-  private readonly velocity = new VelocityPass();
   private readonly motion: [WebGLRenderTarget, WebGLRenderTarget] = [rt(1, 1, false), rt(1, 1, false)];
   private readonly hist: [WebGLRenderTarget, WebGLRenderTarget] = [rt(1, 1, true, 2), rt(1, 1, true, 2)];
   private readonly dofPre = rt(1, 1);
@@ -399,6 +458,7 @@ export class LensMainEffect implements Effect {
   private phases = 8;
   private focusValid = false;
   private finalKey = '';
+  private taaLow = false;
 
   private readonly motionPass: FullscreenPass;
   private readonly taaPass: FullscreenPass;
@@ -409,6 +469,10 @@ export class LensMainEffect implements Effect {
   private readonly tilePass: FullscreenPass;
   private readonly neighborPass: FullscreenPass;
   private readonly finalPass: FullscreenPass;
+  private readonly debugPass = new FullscreenPass({
+    fragmentShader: DEBUG_FRAG,
+    uniforms: { tMotion: { value: null }, tVel: { value: null }, uMode: { value: 0 }, uInRes: { value: new Vector2() } },
+  });
   private readonly cocUniforms = {
     tFocus: { value: null as Texture | null },
     uNear: { value: 0.1 },
@@ -424,10 +488,10 @@ export class LensMainEffect implements Effect {
     this.motionPass = new FullscreenPass({
       fragmentShader: MOTION_FRAG,
       uniforms: {
-        tDepth: { value: null }, tObjVel: { value: null }, tPrevMotion: { value: null }, tColor: { value: null }, tScene: { value: null },
-        uInvViewProj: { value: new Matrix4() }, uPrevViewProj: { value: new Matrix4() },
+        tDepth: { value: null }, tVel: { value: null }, tPrevMotion: { value: null }, tColor: { value: null }, tScene: { value: null },
+        tMask: { value: null }, uHasMask: { value: 0 },
         uJitterUv: { value: new Vector2() }, uPrevJitterUv: { value: new Vector2() }, uRes: { value: new Vector2() },
-        uNear: { value: 0.1 }, uFar: { value: 1000 }, uHasObj: { value: 0 }, uPrevValid: { value: 0 }, uReactive: { value: 0 }, uDisocclusion: { value: 1 },
+        uNear: { value: 0.1 }, uFar: { value: 1000 }, uPrevValid: { value: 0 }, uReactive: { value: 0 }, uDisocclusion: { value: 1 },
       },
     });
     this.taaPass = new FullscreenPass({
@@ -479,6 +543,10 @@ export class LensMainEffect implements Effect {
 
   get enabled(): boolean { return this.lens.enabled; }
   set enabled(v: boolean) { this.lens.enabled = v; }
+  /** QualityScalable hook for the pipeline (forwards to `Lens.setQualityTier`). */
+  setQualityTier(tier: QualityTier): void { this.lens.setQualityTier(tier); }
+  /** Lens consumes the pipeline's shared velocity buffer for TAA / upscaling / motion blur. */
+  get needsVelocity(): boolean { return this.lens.taa.enabled || this.lens.motionBlur.enabled; }
 
   getJitter(ctx: FrameContext, out: Vector2): boolean {
     this.lens.ensureOrder();
@@ -529,32 +597,25 @@ export class LensMainEffect implements Effect {
     const needMotion = taa.enabled || mb.enabled;
     const prev = 1 - this.cur;
 
-    // --- 1. per-object velocities ---
-    let hasObj = false;
-    if (needMotion && taa.objectMotion) {
-      this.velocity.setSize(inW, inH);
-      const began = timer.begin('lens.velocity');
-      hasObj = this.velocity.render(ctx, ctx.depthTexture);
-      if (began) timer.end();
-    }
-    st.movingObjects = hasObj ? this.velocity.count : 0;
+    // --- 1. per-object velocities: the pipeline's shared velocity buffer (needsVelocity) ---
+    st.movingObjects = ctx.velocityTexture ? lens.pipeline.velocity.stats.objects : 0;
 
     // --- 2. motion: dilated velocity, depth, trust ---
-    if (needMotion) {
+    if (needMotion && ctx.velocityTexture) {
       const u = this.motionPass.uniforms;
       u.tDepth.value = ctx.depthTexture;
-      u.tObjVel.value = this.velocity.target.texture;
+      u.tVel.value = ctx.velocityTexture;
       u.tPrevMotion.value = this.motion[prev].texture;
       u.tColor.value = input;
       u.tScene.value = ctx.sceneColor;
-      (u.uInvViewProj.value as Matrix4).copy(ctx.invViewProjection);
-      (u.uPrevViewProj.value as Matrix4).copy(ctx.prevViewProjectionNoJitter);
+      const mask = ctx.shared.get('reactiveMask') as Texture | undefined;
+      u.tMask.value = mask ?? null;
+      u.uHasMask.value = mask ? 1 : 0;
       (u.uJitterUv.value as Vector2).set(this.jitter.x / inW, this.jitter.y / inH);
       (u.uPrevJitterUv.value as Vector2).set(this.prevJitter.x / inW, this.prevJitter.y / inH);
       (u.uRes.value as Vector2).set(inW, inH);
       u.uNear.value = ctx.near;
       u.uFar.value = ctx.far;
-      u.uHasObj.value = hasObj ? 1 : 0;
       u.uPrevValid.value = this.prevValid ? 1 : 0;
       u.uReactive.value = input !== ctx.sceneColor ? taa.reactive : 0;
       u.uDisocclusion.value = taa.disocclusion;
@@ -576,6 +637,12 @@ export class LensMainEffect implements Effect {
     let src: Texture = color;
     let linear = true;
     if (taa.enabled) {
+      if (taa.lowQuality !== this.taaLow) {
+        this.taaLow = taa.lowQuality;
+        const m = this.taaPass.material;
+        if (this.taaLow) m.defines.LOW_QUALITY = ''; else delete m.defines.LOW_QUALITY;
+        m.needsUpdate = true;
+      }
       const u = this.taaPass.uniforms;
       u.tColor.value = color;
       u.tMotion.value = this.motion[this.cur].texture;
@@ -596,11 +663,14 @@ export class LensMainEffect implements Effect {
       u.uLockDecay.value = 1 / Math.max(1, taa.lockFrames);
       u.uLockMisses.value = Math.max(2, Math.round(2 * Math.max(sx0, sy0)));
       const sx = outW / inW, sy = outH / inH;
-      // Reconstruction kernel in OUTPUT pixels (sharp, ~nearest sample when upscaling); coverage
-      // kernel slightly wider (0.7x) so each output pixel gathers more jitter phases: a narrower
-      // one leaves ~4 effective Halton samples per pixel and shows a row/column parity ripple.
-      (u.uReconScale.value as Vector2).set(sx, sy);
-      (u.uCovScale.value as Vector2).set(Math.max(1, sx * 0.7), Math.max(1, sy * 0.7));
+      // Reconstruction kernel in OUTPUT pixels, narrowed by kernelSharpness so the converged
+      // result tends to a box filter instead of box (x) Gaussian. Coverage (how much this frame
+      // refreshes the pixel) uses an output-pixel Gaussian (coverageScale 1; 0.7 was softer: it
+      // let samples ~1 output px away refresh the pixel). Measured against a 2x2 supersampled
+      // reference on the showcase: 1-2 px band energy 0.98-1.00x native, 0.99x quality.
+      const ks = Math.max(1, taa.kernelSharpness);
+      (u.uReconScale.value as Vector2).set(sx * ks, sy * ks);
+      (u.uCovScale.value as Vector2).set(Math.max(1, sx * this.coverageScale), Math.max(1, sy * this.coverageScale));
       const began = timer.begin('lens.taa');
       this.taaPass.render(r, this.hist[this.cur]);
       if (began) timer.end();
@@ -641,7 +711,7 @@ export class LensMainEffect implements Effect {
     fu.tHist.value = src;
     fu.uLinearInput.value = linear ? 1 : 0;
     (fu.uOutRes.value as Vector2).set(outW, outH);
-    fu.uSharpness.value = taa.enabled ? taa.sharpness : 0;
+    fu.uSharpness.value = taa.enabled ? Math.min(1, taa.sharpness + Math.max(0, taa.upscaleSharpening) * Math.max(0, outW / inW - 1)) : 0;
     fu.tMotion.value = this.motion[this.cur].texture;
     fu.tNeighborMax.value = this.neighbor.texture;
     (fu.uInRes.value as Vector2).set(inW, inH);
@@ -651,6 +721,14 @@ export class LensMainEffect implements Effect {
     const began = timer.begin('lens.final');
     this.finalPass.render(r, output);
     if (began) timer.end();
+    if (lens.debugView !== 'none' && needMotion) {
+      const du = this.debugPass.uniforms;
+      du.tMotion.value = this.motion[this.cur].texture;
+      du.tVel.value = ctx.velocityTexture;
+      du.uMode.value = lens.debugView === 'velocity' ? 1 : lens.debugView === 'reactive' ? 2 : 3;
+      (du.uInRes.value as Vector2).set(inW, inH);
+      this.debugPass.render(r, output);
+    }
 
     // --- bookkeeping ---
     this.prevJitter.copy(this.jitter);
@@ -735,9 +813,8 @@ export class LensMainEffect implements Effect {
   }
 
   dispose(): void {
-    this.velocity.dispose();
     for (const t of [...this.motion, ...this.hist, ...this.focus, this.dofPre, this.dofOut, this.dofComp, this.tiles, this.neighbor]) t.dispose();
-    for (const p of [this.motionPass, this.taaPass, this.focusPass, this.prePass, this.gatherPass, this.dofCompPass, this.tilePass, this.neighborPass, this.finalPass]) p.dispose();
+    for (const p of [this.motionPass, this.taaPass, this.focusPass, this.prePass, this.gatherPass, this.dofCompPass, this.tilePass, this.neighborPass, this.finalPass, this.debugPass]) p.dispose();
   }
 }
 
@@ -799,7 +876,7 @@ export class LensFinishEffect implements Effect {
     return l.exposure.auto || g.temperature !== 0 || g.tint !== 0 || g.contrast !== 1 || g.saturation !== 1 ||
       g.lift.x !== 0 || g.lift.y !== 0 || g.lift.z !== 0 || g.gamma.x !== 1 || g.gamma.y !== 1 || g.gamma.z !== 1 ||
       g.gain.x !== 1 || g.gain.y !== 1 || g.gain.z !== 1 ||
-      f.chromaticAberration > 0 || f.vignette > 0 || f.grain > 0 || f.streak > 0;
+      f.chromaticAberration > 0 || f.vignette > 0 || f.grain > 0 || l.effectiveStreak > 0;
   }
   set enabled(v: boolean) { this.lens.enabled = v; }
 
@@ -846,7 +923,7 @@ export class LensFinishEffect implements Effect {
       this.ae[1] = t;
     }
 
-    if (f.streak > 0) {
+    if (this.lens.effectiveStreak > 0) {
       const w = Math.max(1, Math.ceil(ctx.width / 2)), h = Math.max(1, Math.ceil(ctx.height / 4));
       resize(this.streakA, w, h);
       resize(this.streakB, w, h);
@@ -876,7 +953,7 @@ export class LensFinishEffect implements Effect {
     u.tInput.value = input;
     u.tExposure.value = this.ae[1].texture;
     u.uAutoExposure.value = ex.auto ? 1 : 0;
-    u.uStreak.value = f.streak;
+    u.uStreak.value = this.lens.effectiveStreak;
     (u.uStreakTint.value as Vector3).copy(f.streakTint);
     (u.uLift.value as Vector3).copy(g.lift);
     (u.uGammaInv.value as Vector3).set(1 / Math.max(g.gamma.x, 1e-3), 1 / Math.max(g.gamma.y, 1e-3), 1 / Math.max(g.gamma.z, 1e-3));

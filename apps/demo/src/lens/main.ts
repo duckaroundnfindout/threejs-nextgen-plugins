@@ -11,7 +11,8 @@
  *   mode=native|taa|bilinear|upscale   split=a,b (e.g. split=native,upscale)   splitx=0..1
  *   loupe=x,y (uv, y down)   zoom=4   tier=performance|balanced|quality|ultraQuality|native
  *   cam=0..3   move=1 (camera strafes)   anim=0   freeze=T (fixed animation time)   night=1
- *   dof=1 mb=1 ae=1 grade=1 film=1 streak=1   sharp=0.25   flicker=1.5   dyn=120 (targetFps)
+ *   dof=1 mb=1 ae=1 grade=1 film=1 streak=1   sharp=0.6   kernel=2   upsharp=0.8   lowq=1
+ *   flicker=1.5   dyn=120 (targetFps)   lensdebug=velocity|trust|reactive
  *   full=1 (single pipeline with Lumina + Atmos + Lens: integration test)   preset=<atmos preset>
  *   gpu=frame|passes|both (default both: alternate frames)   ui=0
  */
@@ -83,7 +84,7 @@ if (!MODES.includes(state.mode)) state.mode = 'upscale';
 
 // shared Lens knobs, copied into every Lens instance each frame (references, no allocation)
 const knobs = {
-  taa: { sharpness: qn('sharp', 0.25), clipGamma: qn('gamma', 1.25), antiFlicker: qn('flicker', 1.5), specularClip: 1, reactive: qn('reactive', 1), disocclusion: 1, objectMotion: true, lockThreshold: qn('lock', 0.12), mipBias: qn('mipbias', -0.5), maxWeight: qn('weight', 12) },
+  taa: { sharpness: qn('sharp', 0.6), kernelSharpness: qn('kernel', 2), upscaleSharpening: qn('upsharp', 0.8), lowQuality: qb('lowq', false), clipGamma: qn('gamma', 1.25), antiFlicker: qn('flicker', 1.5), specularClip: 1, reactive: qn('reactive', 1), disocclusion: 1, objectMotion: true, lockThreshold: qn('lock', 0.12), mipBias: qn('mipbias', -0.5), maxWeight: qn('weight', 12) },
   dof: { enabled: qb('dof', false), autofocus: true, fStop: 1.8, maxRadius: 24, focusDistance: 8, samples: 56 },
   motionBlur: { enabled: qb('mb', false), shutter: 0.5, referenceFps: 60, samples: 10 },
   exposure: { auto: qb('ae', false), strength: 0.6, compensation: 0 },
@@ -94,6 +95,7 @@ if (qb('grade', false)) Object.assign(knobs.grading, { temperature: 8, contrast:
 if (qb('film', false)) Object.assign(knobs.film, { chromaticAberration: 0.25, vignette: 0.35, grain: 0.06 });
 if (qb('streak', false)) knobs.film.streak = 0.25;
 let lut = qb('grade', false) ? createLookLut('tealOrange') : null;
+const debugView = { view: (q.get('lensdebug') ?? 'none') as 'none' | 'velocity' | 'trust' | 'reactive' };
 
 function createSlot(mode: Mode): Slot {
   const pipeline = new NextGenPipeline(renderer, { toneMapping: 'agx', exposure: night ? 1.6 : 1 });
@@ -151,6 +153,7 @@ function slot(mode: Mode): Slot {
 
 function applyKnobs(lens: Lens): void {
   Object.assign(lens.taa, knobs.taa);
+  lens.debugView = debugView.view;
   Object.assign(lens.dof, knobs.dof);
   Object.assign(lens.motionBlur, knobs.motionBlur);
   Object.assign(lens.exposure, knobs.exposure);
@@ -275,6 +278,10 @@ fQ.add(state, 'targetFps', 30, 360, 1).onChange((v: number) => {
 });
 const fT = gui.addFolder('TAA');
 fT.add(knobs.taa, 'sharpness', 0, 1);
+fT.add(knobs.taa, 'upscaleSharpening', 0, 2).name('extra sharpening / upscale');
+fT.add(knobs.taa, 'kernelSharpness', 1, 4).name('reconstruction kernel sharpness');
+fT.add(knobs.taa, 'lowQuality').name('low-quality resolve (potato)');
+fT.add(debugView, 'view', ['none', 'velocity', 'trust', 'reactive']).name('debug view');
 fT.add(knobs.taa, 'maxWeight', 2, 32).name('history weight');
 fT.add(knobs.taa, 'clipGamma', 0.75, 2.5);
 fT.add(knobs.taa, 'antiFlicker', 0, 4);

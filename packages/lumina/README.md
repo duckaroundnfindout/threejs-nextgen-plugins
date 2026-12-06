@@ -50,6 +50,10 @@ lumina.invalidate();                       // everything (in place: cascades sta
 
 // moving objects: mark them before setScene/invalidate (or call setDynamic)
 orb.userData.luminaDynamic = true;         // becomes an analytic sphere/box proxy (max 16)
+
+// characters / crowds / cars: analytic occluders, re-submitted every frame (up to 512 drawn)
+walkers.userData.luminaOccluder = { type: 'capsule', radius: 0.22, height: 1.7 }; // per instance
+lumina.occluders.capsule(ax, ay, az, bx, by, bz, 0.3);  // or immediate mode, this frame only
 ```
 
 `Lumina.create` waits for the worker and WASM module to load. If either fails (CSP, no
@@ -77,7 +81,8 @@ Lumina reads the scene as you would normally author it for three.js. It adds a f
 | **Sky** | `lumina.sky.auto = true` follows `ctx.shared` `skyColor` (Atmos sets it). Otherwise set `sky.zenith/horizon/ground` as **mean radiance**, the same units as a `MeshBasicMaterial` colour. Rays that leave the volume see the sky. |
 | **Exclusions** | `userData.luminaIgnore = true` (also inherited by children) removes an object from the voxeliser, for example glass, foliage cards and helpers. `MeshBasicMaterial`, `ShaderMaterial` and `RawShaderMaterial` are never patched. |
 | **Proxies** | `userData.luminaProxyGeometry = someLowPolyGeometry` voxelises that geometry in place of the render mesh. Use it for virtualised geometry (Strata) or heavy CAD. `SkinnedMesh` is always skipped. To make a character occlude, parent a simple box/sphere `Mesh` to it with `colorWrite = false, depthWrite = false` and `userData.luminaDynamic = true`. `InstancedMesh` is voxelised per instance with its instance matrices. For huge crowds (Horde), use one proxy or `luminaIgnore`. |
-| **Dynamic objects** | `userData.luminaDynamic = true` turns the object into an analytic proxy: a sphere for `SphereGeometry`/`IcosahedronGeometry`, otherwise its oriented bounding box. Proxies cast soft shadows and occlude GI rays, but they are not re-voxelised and do not emit into the volume. At most 16 proxies are used, nearest first. |
+| **Dynamic objects** | `userData.luminaDynamic = true` turns the object into an analytic proxy: a sphere for `SphereGeometry`/`IcosahedronGeometry`, otherwise its oriented bounding box. Proxies cast soft shadows and occlude GI rays, but they are not re-voxelised and do not emit into the volume. At most 16 proxies are used, nearest first. They also get analytic contact AO (`lumina.proxyAO`). |
+| **Characters, crowds, cars** | `lumina.occluders` (see "Dynamic occluders"): hundreds of capsules / spheres / boxes per frame for contact AO and soft sun + local-light shadows. Not in the volume. `InstancedMesh` / instanced geometry: `userData.luminaOccluder = { type, radius, height, attribute }`. |
 | **Albedo override** | `userData.luminaAlbedo = Color` sets the albedo used in the volume. By default it is `color × average(map)`, computed once on an 8×8 canvas. |
 
 **Unit convention:** Lumina works in mean radiance L̄ = E/π. three's `AmbientLight` colour is
@@ -90,12 +95,19 @@ front face, unless `material.side === DoubleSide`.
 
 ## Quality tiers
 
-| tier | cascades × res | finest voxel | volume rays / update | GI slices × steps | DF shadow steps | contact | hi-Z SSR steps | SSR res | local-light DF steps | local-light samples / px | local-light contact |
+| tier | cascades × res | finest voxel | volume rays / update | GI slices × steps | DF shadow steps | contact | hi-Z SSR steps | SSR res | local-light DF steps | local-light samples / px | local-light screen-space steps |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `low` | 2 × 64³ | 0.30 m | 2 / every 16 frames | 1 × 6 | 24 | 8 | 32 | half | 16 | 1 (reservoir) | off |
-| `medium` | 3 × 64³ | 0.30 m | 3 / 8 | 2 × 8 | 32 | 12 | 40 | half | 20 | 2 (strongest + reservoir) | off |
-| `high` | 3 × 128³ | 0.15 m | 6 / 8 | 2 × 10 | 48 | 16 | 56 | full | 28 | 2 | 8 steps |
-| `ultra` | 4 × 128³ | 0.15 m | 8 / 8 | 3 × 14 | 64 | 24 | 80 | full | 40 | 2 | 12 steps |
+| `potato` | 2 × 64³ | 0.30 m | 1 / every 32 frames | 1 × 4, 1 à-trous pass | 16 (half-res mask) | 4 | none: env probe only | — | none (occluder shadows only) | — | — |
+| `low` | 2 × 64³ | 0.30 m | 2 / every 16 frames | 1 × 6 | 24 | 8 | 32 | half | 16 | 1 (reservoir) | 6 |
+| `medium` | 3 × 64³ | 0.30 m | 3 / 8 | 2 × 8 | 32 | 12 | 40 | half | 20 | 2 (strongest + reservoir) | 8 |
+| `high` | 3 × 128³ | 0.15 m | 6 / 8 | 2 × 10 | 48 | 16 | 56 | full | 28 | 2 | 12 |
+| `ultra` | 4 × 128³ | 0.15 m | 8 / 8 | 3 × 14 | 64 | 24 | 80 | full | 40 | 2 | 16 |
+
+`potato` keeps the signature look for weak GPUs: SSILVB AO + one-bounce GI with one world ray per
+pixel into the radiance volume, a soft DF sun shadow (half-res mask), local lights without DF
+shadows, and reflections from the environment probe (`scene.environment`, roughness-mipped,
+blended towards the GI where AO says the probe cannot see) instead of hi-Z + DF tracing. It skips
+the hi-Z build, the reflection and reflection-temporal passes and the local-light shadow passes.
 
 Each cascade doubles the voxel size. The ranges are about 19 m / 38 m / 77 m (/ 154 m) on
 high/ultra. `lumina.quality = 'medium'` switches tiers at runtime and rebuilds the volume.
@@ -105,20 +117,23 @@ high/ultra. `lumina.quality = 'medium'` switches tiers at runtime and rebuilds t
 
 ```ts
 lumina.enabled                         // master switch; restores materials and the sun shadow map
-lumina.quality                         // 'low' | 'medium' | 'high' | 'ultra'
+lumina.quality                         // 'potato' | 'low' | 'medium' | 'high' | 'ultra'
 lumina.gi             = { enabled, intensity = 1, radius = 2.5 /*m, screen-space search*/, thickness = 0.6 /*m, bitmask slab*/, aoOnGI = 0 }
 lumina.ao             = { enabled, intensity = 1 }
 lumina.reflections    = { enabled, intensity = 1, maxRoughness = 1, maxDistance = 40,
                           environment = null /*CubeTexture; null = scene.environment*/, envIntensity = 1,
                           screenHits = true /*look DF hits up on screen*/, probePosition = null /*Vector3*/ }
 lumina.lights         // local lights, see "Local lights" below
+lumina.occluders      // dynamic analytic occluders, see "Dynamic occluders" below
+lumina.proxyAO        = true   // luminaDynamic proxies also get analytic contact AO
+lumina.temporal       = { useVelocity = true /*ctx.velocityTexture when present*/, requestVelocity = false, rejection = true }
 lumina.softShadows    = { enabled, softness = 1.2 /*deg, sun angular radius*/, normalBias = 1, startBias = 1.5 /*voxels*/ }
 lumina.contactShadows = { enabled, length = 0.35 /*m*/ }
 lumina.radianceVolume = { enabled, bounce = 1 /*0 = single bounce*/, emissive = 1 }
 lumina.sky            = { auto, zenith, horizon, ground, intensity }
 lumina.emissiveGroups // Float32Array(16)
 lumina.debugView      // see Quick start
-lumina.stats          // { gpu: {volume, shadows, gbuffer, lights, ssgi, gi-temporal, composite, reflections, final} ms, lights, volumeReady, cascadesValid, workerMs, uploadMs, queuedJobs, triangles, proxies }
+lumina.stats          // { gpu: {volume, occluders, shadows, gbuffer, lights, ssgi, gi-temporal, composite, reflections, final} ms, lights, volumeReady, cascadesValid, workerMs, uploadMs, queuedJobs, triangles, proxies, occluders }
 ```
 
 `stats.gpu` is filled when `EXT_disjoint_timer_query_webgl2` is available. Values are smoothed
@@ -155,8 +170,8 @@ lumina.lights.add({ type: 'rect', position: [0, 2, -5], direction: [0, 0, 1], up
 head.visible = false; lumina.lights.remove(head);
 
 lumina.lights.enabled / intensity / bounce
-lumina.lights.shadows  = { enabled, softness = 1, contact = true, contactLength = 0.25 }
-lumina.lights.emissive = { enabled, specular = 1, minRadiance = 0.4, shadows = false }
+lumina.lights.shadows  = { enabled, softness = 1, contact = true /*screen-space ray*/, contactLength = 0.25, screenLength = 1.5 }
+lumina.lights.emissive = { enabled, specular = 1, minRadiance = 0.4, shadows = false, screenShadows = true }
 lumina.lights.forward  = true   // forward Lumina lights on transparent materials + env probe captures
 lumina.lights.stats    // { total, packed, adopted, emitters }
 ```
@@ -179,6 +194,72 @@ force a shape with `userData.luminaLightShape = 'tube' | 'rect' | 'sphere' | 'no
 transparent `MeshStandardMaterial`/`MeshPhysicalMaterial` (same BRDF, all lights in the table,
 no tiles), **without shadows**. The same forward path lights opaque surfaces in non-main
 renders (CubeCamera env probes), so probes see lamp-lit streets.
+
+## Dynamic occluders
+
+Characters, crowds and cars move every frame, so they are not voxelised. `lumina.occluders` takes
+analytic shapes instead (capsules, spheres, oriented boxes), re-submitted every frame, and gives
+them **contact AO, soft sun shadows and soft local-light shadows**, per pixel, deterministic (no
+noise, no history, so nothing ghosts when they move). They do not bounce, emit, or occlude GI /
+reflection rays (the 16 `luminaDynamic` proxies still do that).
+
+```ts
+import { OCCLUDE_AO, OCCLUDE_SUN, OCCLUDE_LIGHTS, OCCLUDE_ALL } from '@threejs-nextgen/lumina';
+const O = lumina.occluders;
+
+// 1. immediate mode: world space, valid for the next pipeline.render() only
+O.capsule(ax, ay, az, bx, by, bz, radius, flags = OCCLUDE_ALL);
+O.sphere(x, y, z, radius, flags);
+O.box(cx, cy, cz, hx, hy, hz, qx = 0, qy = 0, qz = 0, qw = 1, flags);   // half extents + quaternion
+
+// 2. per-frame callback (called inside pipeline.render, before culling)
+const off = O.addSource((occ) => { for (const a of agents) occ.capsule(a.x, a.y + 0.3, a.z, a.x, a.y + 1.4, a.z, 0.3); });
+
+// 3. retained handles, optionally parented (local coordinates)
+const h = O.add({ type: 'box', parent: car, position: [0, 0.6, 0], halfSize: [0.9, 0.45, 2.1] });
+h.visible = false; O.remove(h);
+
+// 4. userData hooks, picked up during Lumina's scene traversal (visible objects only)
+instancedMesh.userData.luminaOccluder = { type: 'capsule', radius: 0.22, height: 1.7 };   // one per instance
+crowdPartMesh.userData.luminaOccluder = { type: 'capsule', radius: 0.3, height: 1.2, attribute: 'hordeI0' };
+//   ^ InstancedBufferGeometry: xyz of the named instanced attribute is the instance origin
+//     (deduplicated per buffer, so parts sharing one instance buffer are counted once)
+obj.userData.luminaOccluders = (occ, obj) => { /* submit anything */ };
+
+O.enabled; O.ao = { enabled, intensity = 1, distance = 1 /*m beyond the surface*/ };
+O.shadows = { sun: true, lights: true, sunLength = 6 /*m*/, lightLength = 3 /*m*/, softness = 1 };
+O.stats   // { submitted, packed }
+```
+
+Horde crowds: GPU-skinned crowds stay `luminaIgnore`; give one part mesh per (archetype, LOD)
+`userData.luminaOccluder = { type: 'capsule', radius, height, attribute: 'hordeI0' }` (the
+crowd's instance buffers hold only the agents visible this frame, so agents behind the camera
+cast no shadow into view).
+
+**How.** Every frame the submissions are frustum-culled on the CPU (sphere grown by the AO /
+light reach and swept along the sun shadow), and if there are more than 512 the most important
+(`radius / distance`) are kept; they go into a 4 × 512 RGBA32F table. A tile pass (16 × 16 px,
+depth range from the prepass) tests each occluder's AO, light and sun-shadow bounding spheres and
+writes a 512-bit mask per tile. Then:
+
+- **Sun**: the shadow mask pass multiplies the visibility of every tile occluder. Capsules use the
+  closest point between the shadow ray and the segment, treated as a sphere: the overlap of the
+  sun disc (angular radius `softShadows.softness × occluders.shadows.softness`) and the occluder
+  disc gives the penumbra, so it hardens at contact. Boxes sphere-trace their SDF along the ray
+  with the min(d / t·tanθ) estimator. Shadows fade over the last 30 % of `sunLength`.
+- **AO and local lights** (one half-res pass, upsampled depth/normal-aware): cosine-weighted
+  sphere occlusion (exact above the horizon, C1 blend across it) for capsules, and the exact
+  polygon form factor of the front faces for boxes, multiplied over occluders and applied to the
+  indirect diffuse and specular occlusion. For lights, the two lights with the largest diffuse
+  irradiance at the pixel get the same cone-vs-occluder visibility (cone angle = light size /
+  distance); the lost fraction of the summed tile irradiance becomes a visibility ratio that
+  multiplies the composite's exact light sum.
+- Receivers inside an occluder (a character's own pixels inside its capsule) are skipped, with a
+  fade from 0.6 × to 1 × the radius.
+
+Measured on the street demo (60 walkers + 2 car proxies, about 40–60 occluders in view, 1080p):
+tile cull + occluder pass ≈ 0.03–0.04 ms; the shadow-mask and composite passes are not measurably
+slower (within the run-to-run noise on this shared GPU).
 
 ## How it works
 
@@ -262,7 +343,12 @@ This runs at half resolution on a packed linear-depth + view-normal buffer.
   coarser cascade when the cone footprint exceeds 2 voxels), or the sky when it leaves the
   volume. Disocclusions and off-screen bounce lighting come from this ray.
 - **Denoise**: temporal accumulation with 4-tap depth/normal-validated history,
-  mean ± 2.5σ neighbourhood clamp and per-pixel age (up to 24). Then two à-trous 5×5 passes
+  mean ± 2.5σ neighbourhood clamp and per-pixel age (up to 24). **Variance-guided restart**: when
+  the clamp has to move the history by more than ~0.5–2σ, the history is stale (a shadow or light
+  moved, a disocclusion the depth test missed), so its age drops towards 3 and the new frame takes
+  over within a few frames instead of fading out over 24. Pixels that `ctx.velocityTexture` marks
+  as object motion are reprojected with their own motion vector and capped at age 6. Without a
+  velocity buffer only camera reprojection + the rejection are used. Then two à-trous 5×5 passes
   (the step doubles for young pixels), and a depth/normal-aware upsample to full resolution.
 - AO is the unoccluded-sector fraction and multiplies GI. It does not darken direct light.
 
@@ -279,7 +365,10 @@ This runs at half resolution on a packed linear-depth + view-normal buffer.
   traced.
 - The temporal resolve reprojects the *virtual* reflected point (the hit distance is stored in
   alpha). It blends toward surface reprojection as roughness rises, uses a 3×3 clamp and
-  α = 0.25.
+  α = 0.25. It trusts the new frame more when the stored hit distance changed (something moved
+  through the reflection) or when the history lies far outside the clamp box, and on moving
+  reflectors (object motion in `ctx.velocityTexture`) it reprojects with the surface motion at
+  α ≥ 0.5.
 - Wet surfaces need no special casing. Lower roughness (for example via `roughnessMap`, or
   Atmos' wetness) makes them reflect more.
 
@@ -304,7 +393,8 @@ The linear march above has been replaced:
 
 ### 7. Composite: `DIFFUSE_COMPOSITE_FRAG`, `FINAL_COMPOSITE_FRAG`
 
-`out = lit + albedo·(1−metal)·GI·π·gi.intensity` (the GI term is AO'd), then
+`out = lit + albedo·(1−metal)·GI·π·gi.intensity` (the GI term is AO'd; occluder AO goes through
+Jimenez' multi-bounce fit, so bright materials keep more light in creases and it is tinted), then
 `+ (F0·A + B)·specOcc·reflection·reflections.intensity`. Here A and B come from Karis'
 analytic environment-BRDF fit and `specOcc` is derived from AO. Metals get no diffuse GI.
 
@@ -323,7 +413,12 @@ analytic environment-BRDF fit and `specOcc` is derived from AO. Metals get no di
 4. **Shadows** use the ratio estimator (Heitz et al. 2018): at half res, the strongest light in
    the tile mask (medium+) plus one light picked by weighted reservoir sampling are traced
    through the DF (cone-like soft shadow, aperture = light size / distance, stops 1.5 voxels
-   short of the light) plus an optional short screen-space contact march.
+   short of the light) plus a **screen-space shadow ray** towards the light (all tiers from low;
+   up to `max(contactLength, screenLength)`, denser near the receiver, stopping 1.5 light radii
+   short of the light). The screen-space ray catches visible geometry thinner than a voxel and
+   shells between a receiver and a light that sits inside them (car bodywork around a lamp),
+   which the DF trace skips because it stops short of the light. Emitter-fitted lights, which have
+   no DF shadow, get the screen-space ray only (`lights.emissive.screenShadows`).
    `Σ shadowed / Σ unshadowed` per channel is stored, denoised by the GI temporal (age 16)
    and spatial filters, upsampled depth/normal-aware and multiplied onto the exact full-res
    sum. Noise lives only in a smooth ratio, so still frames converge and do not boil.
@@ -368,11 +463,27 @@ other work, ±15 %):
 | high | 2.6–2.8 ms | 0.26–0.34 | 0.25–0.27 | 0.51–0.57 | 0.72–0.80 |
 | ultra | ~3.9 ms | 0.29 | 0.25 | 0.65 | 1.39 |
 
+**Re-measured after the occluder / potato work** (same view, 1920×1080, 60 walkers, ~40–60
+occluders packed; interleaved tier switching inside one page, 4 rounds, per-pass minimum of the
+per-round medians; the GPU was shared with other agents' jobs, so treat ±30 % as noise):
+
+| tier | street (131 lights) sum of passes | of which composite | atrium (`?scene=atrium`) |
+| --- | --- | --- | --- |
+| potato | 0.69–1.0 ms | 0.25–0.5 | 0.84 ms |
+| low | 1.2–1.35 ms | 0.26–0.36 | 1.6 ms |
+| medium | 1.5–2.1 ms | 0.26–0.28 | 2.4 ms |
+| high | ~3.0 ms | 0.26 | ~3.0 ms |
+| ultra | 2.3–3.7 ms | 0.26 | 3.7 ms |
+
+`potato` is under 1 ms at 1080p here but not "well under" in the many-lights street: the deferred
+shading of ~100 visible lights in the composite (0.25 ms+) dominates; the same street with
+`lights=0` measures 0.45 ms (volume 0.08, occluders 0.03, mask 0.04, SSGI 0.12, GI denoise 0.05,
+composite 0.08, final 0.03). None of these numbers were measured on a weak GPU.
+
 High, same view, lights off: 2.13 ms (local lights add ≈ 0.65 ms for 131 lights: 0.3 tile
 cull + shadow sampling + denoise, 0.18 shading in the composite, 0.1–0.15 volume injection).
 The hi-Z reflection pass costs about the same as the old linear march (0.5 ms at full res).
-The low tier currently measures *higher* than medium in the composite pass with lights on;
-not yet explained (see limitations). Still-frame stability at high, 720p, three frames 400 ms
+Still-frame stability at high, 720p, three frames 400 ms
 apart: mean |Δ| 0.15/255, 0.013 % of pixels change by more than 8/255 (sub-pixel distant
 geometry only).
 
@@ -392,14 +503,24 @@ the scene (`setScene`/`invalidate`) allocates and transfers triangle buffers to 
   Objects smaller than a voxel are missing from the volume, so they get no off-screen bounce
   and no DF shadow; contact shadows partly cover the latter.
 - **Local lights**: max 256 per frame (importance-sorted beyond that; lights can pop at the
-  cut). Shadows only exist where the DF has geometry: objects thinner than a voxel and
-  dynamic objects outside their proxies do not shadow lamps (contact shadows help on high).
+  cut). DF shadows only exist where the DF has geometry; thinner objects and shells around a
+  light are caught only by the screen-space ray, i.e. only while they are visible on screen
+  (not behind the camera, not hidden behind other geometry, not beyond `screenLength`).
   The shadow ratio is shared per pixel, so a pixel lit by two differently coloured lights,
-  one of them shadowed, gets an approximate colour in the penumbra. On fast motion the
-  shadow ratio ghosts for a few frames (no velocity buffer yet).
-- Emissive-fitted lights are **unshadowed** by default (`lights.emissive.shadows`): fitted
-  lights mounted against walls self-shadow in the DF. Their specular can leak through thin
-  geometry. Large or oddly shaped emissive meshes are approximated by one box-fitted light.
+  one of them shadowed, gets an approximate colour in the penumbra. Moving DF shadows (car
+  proxies) still trail for 2–3 frames after the variance-guided restart; with
+  `ctx.velocityTexture` the moving object's own pixels reproject correctly.
+- Emissive-fitted lights have no DF shadow by default (`lights.emissive.shadows`): fitted
+  lights mounted against walls self-shadow in the DF. They get screen-space shadows only, so
+  their specular can still leak through thin geometry that is off screen. Large or oddly shaped
+  emissive meshes are approximated by one box-fitted light.
+- **Dynamic occluders** are crude stand-ins: a capsule per character means no limb detail, the
+  capsule AO is a sphere-at-the-closest-point approximation (it under-darkens next to long
+  capsules), local-light occluder shadows are evaluated for the two strongest lights of each
+  pixel only (weaker lights are unshadowed by them), and they do not affect GI rays,
+  reflections or the volume. The tile depth range comes from a stride-2 depth scan, so a
+  sub-2-pixel receiver can miss its tile's occluders. Above 512 in view, the least important
+  are dropped (they can pop).
 - Adopted three lights are hidden from three's forward pass with `layers.mask = 0`. Code that
   reads `light.layers` or toggles them will fight with this. If the pipeline is disabled
   without `lumina.enabled = false`, adopted lights stay hidden.
@@ -407,7 +528,14 @@ the scene (`setScene`/`invalidate`) allocates and transfers triangle buffers to 
   tile culling (cost scales with the full table on those pixels only).
 - Sphere/tube energy normalisation and the Karis line diffuse are approximations (the
   usual real-time ones); LTC is used only for rects.
-- The low tier's composite is unexpectedly more expensive than medium's with many lights.
+- The earlier note that `low` measured slower than `medium` with many lights did not reproduce
+  with interleaved, min-of-median measurements: the composite costs the same on both
+  (≈ 0.26 ms) and `low` is cheaper overall. The old numbers were single smoothed samples on a
+  GPU shared with other jobs. Runtime tier switches were genuinely broken until now (the new
+  worker dropped the scene sent before its WASM finished loading, so the volume never rebuilt,
+  and disposed cascade textures were re-created by three); both are fixed.
+- `potato` reflections are the environment probe only: no screen-space detail, no local
+  reflections of nearby objects except through the probe; they are only as good as the probe.
 - **Dynamic objects** are analytic box/sphere proxies. They shadow and occlude, but they do
   not bounce colour or emit in the volume. Screen-space GI still picks up their colour while
   they are visible. Skinned meshes are skipped, and morph targets are ignored (the base pose is voxelised).

@@ -69,28 +69,34 @@ coverage and vanish. Lens patches built-in materials (`onBeforeCompile`, chained
 `texture2D(s, uv)` becomes `texture(s, uv, lensMipBias)`, with `lensMipBias = log2(renderScale)
 + taa.mipBias` (−0.5) while the main pass renders, reset to 0 right after it.
 
-**Motion (internal res, 1 pass).** Camera motion from depth: world position from the jittered
-inverse view-projection, reprojected with the *unjittered* previous view-projection. Velocity
-is dilated (closest depth in 3×3) so silhouettes carry the foreground motion. Per-object
-velocities overwrite this where present (below). The same pass writes linear depth (kept for
-next frame) and a **history trust** value:
+**Motion (internal res, 1 pass).** Reads core's shared velocity buffer (`ctx.velocityTexture`,
+below), dilated (closest depth in 3×3) so silhouettes carry the foreground motion. The same pass
+writes linear depth (kept for next frame) and a **history trust** value:
 - *disocclusion*: the reprojected point is compared with last frame's linear depth (2×2,
   tolerance grows with local depth slope); something in front last frame → trust 0;
 - *reactive overlays*: `chain input − ctx.sceneColor` is what was composited after the main pass
-  (Atmos fog/clouds/rain). A 1-texel ridge of that difference along an axis, counting only
-  neighbours at the same depth, is a streak (rain) → lower trust. Large overlays (fog, clouds
-  seen through leaf gaps) are not ridges and are left alone.
+  (Atmos fog/clouds/rain). A 1-texel horizontal ridge of that difference that also continues
+  vertically (≥ 2 of 4 vertical neighbours, at the same depth) is a streak (rain) → lower trust;
+  a plugin can also publish an explicit mask as `ctx.shared.set('reactiveMask', texture)` (R = 0…1).
+  Reactive pixels reduce history weight 90 %, disable locks/anti-flicker and are remembered for a
+  few frames, so rain streaks do not smear. Large overlays (fog, clouds) are left alone.
 
-**Object motion.** Each frame, visible meshes whose `matrixWorld` changed get a proxy (shares
-geometry, instance matrices, skeleton, morph influences) drawn with a velocity shader into an
-internal-res target. No depth buffer: the fragment shader depth-tests itself against the main
-pass depth, so only visible surfaces write. Only moved objects cost anything.
+**Motion vectors (core `pipeline.velocity`).** Lens declares `needsVelocity`; core then renders
+a shared RGBA16F internal-res buffer after the main pass (xy = current − previous UV, unjittered;
+z = previous linear depth; w = 1 where an object wrote). Camera motion is a fullscreen fill from
+depth, skipped entirely while the camera has been still for 2 frames and nothing moves. Moving
+objects get a proxy (shares geometry) drawn with a velocity shader that depth-tests itself
+against the main depth: rigid meshes (previous `matrixWorld`), `InstancedMesh` (previous
+`instanceMatrix`, copied only when its version changes), `SkinnedMesh` (previous bone texture per
+`Skeleton`), and Horde crowds (previous instance record + previous pose from the WASM core, via a
+`VelocityProvider`). Static objects cost nothing. Any effect can read it via `ctx.velocityTexture`.
 
 **Temporal resolve / upscale (output res, 1 pass, MRT history + aux).**
 - 3×3 input samples (tonemapped `c/(1+max c)`, YCoCg). Current estimate = Gaussian
   (Blackman-Harris approx.) weights in *output-pixel* units around this output pixel's centre,
-  using the exact jittered sample positions. *Coverage* = the same kernel at 0.7× scale: how much
-  this frame actually knows about this output pixel (≈1 at native, 0.01–1 when upscaling).
+  using the exact jittered sample positions; `taa.kernelSharpness` (default 2) narrows it.
+  *Coverage* = the same kernel: how much this frame actually knows about this output pixel
+  (≈1 at native, 0.01–1 when upscaling).
 - History: Catmull-Rom (5 bilinear taps) at `uv − velocity`. Accumulated weight `W` stored in
   history alpha; blend `α = coverage / (W·trust + coverage)`, `W ≤ maxWeight` (lower while
   moving). This is what turns 32 jittered quarter-res frames into one full-res image.
@@ -108,7 +114,8 @@ pass depth, so only visible surfaces write. Only moved objects cost anything.
 - NaN/Inf guard.
 
 **Final (output res, 1 pass).** RCAS (FidelityFX robust contrast-adaptive sharpening) on the
-tonemapped history (never fed back), inverse tonemap, optional motion blur.
+tonemapped history (never fed back), strength `min(1, sharpness + upscaleSharpening·(out/in − 1))`,
+inverse tonemap, optional motion blur.
 
 **Depth of field (before the resolve).** Thin-lens CoC from depth (`f²/N`, focal length from
 FOV + 24 mm sensor unless set), GPU-only autofocus (1×1 ping-pong, no readback), half-internal-res
@@ -132,6 +139,22 @@ LUTs go to core's new `pipeline.outputLut` (applied after tone mapping, display 
 dynamic resolution runs inside `[max(0.34, 0.6·tier), tier]`. History lives at output resolution,
 so internal-resolution changes do not pop: the jitter phase count follows the ratio, the
 disocclusion test is skipped for the one frame whose previous depth was resized away.
+
+`Lens` implements core's `QualityScalable`: `pipeline.autoQuality({ targetFps })` (or
+`pipeline.setQualityTier(tier)`) calls `lens.setQualityTier(tier)` with `LENS_TIERS`: potato
+and low enable `taa.lowQuality` (bilinear history, no locks/anti-flicker) and drop the streak;
+DoF samples 16/28/40/56/72 and motion-blur samples 4/6/8/10/12 from potato to ultra. The
+governor drives render scale first, then tiers.
+
+## Sharpness (measured against a 2×2 SSAA reference, showcase hero shot)
+
+DoG (1–2 px band) energy relative to the reference; before → after this revision
+(kernel 0.7× coverage / RCAS 0.25 → `kernelSharpness` 2 / RCAS 0.6 + upscale term):
+native 0.98 → 1.00×, ultraQuality (77 %) 0.95 → 1.00×, quality (67 %) 0.93 → 0.99×; no-Lens
+(aliased) 1.04×. Laplacian energy native 0.86 → 0.95×. Cost: a frame-to-frame luma flicker metric
+on a still camera rose from ~0.005 to ~0.009 (noisy measurement); lower `kernelSharpness` /
+`sharpness` if that matters more than detail. Reactive-flagged pixels in heavy rain fell
+16.7 % → 8.3 % (fewer false positives on edges) and rain no longer leaves trails.
 
 ## Numbers (RTX 4090, 1920×1080 output, GPU timer queries)
 
@@ -163,20 +186,25 @@ first-sight record of an object allocate once).
 | content | vectors |
 |---|---|
 | static geometry, camera motion | exact (depth reprojection) |
-| rigid `Mesh` / `InstancedMesh` / `SkinnedMesh` whose `matrixWorld` moved | per-object |
-| `InstancedMesh` per-instance motion (Horde crowds) | **camera only** (object transform only) |
-| `SkinnedMesh` bone animation | **current pose for both frames** (root motion only) |
+| rigid `Mesh` whose `matrixWorld` moved | per-object |
+| `InstancedMesh` per-instance motion | per-instance (previous `instanceMatrix`) |
+| `SkinnedMesh` bone animation | per-vertex (previous bone matrices) |
+| Horde crowds (instanced + GPU skinning) | per-vertex (previous record + previous pose) |
+| morph targets, vertex-shader wind (foliage) | camera only |
 | `BatchedMesh` (Strata) | camera only (Strata is static world geometry, so this is correct) |
-| custom `ShaderMaterial` / `RawShaderMaterial` | camera only unless `userData.lensVelocity = true` |
+| custom `ShaderMaterial` / `RawShaderMaterial` | camera only unless `userData.nextgenVelocity` is `true` or a `VelocityProvider` |
 | transparent / non-depth-writing | velocity of what is behind them |
 
-Opt an object out with `userData.lensVelocity = false`. Camera-only content still resolves
-cleanly when it moves slowly; fast walking crowds rely on clipping and show slight smearing.
+Opt an object out with `userData.nextgenVelocity = false` (legacy `lensVelocity = false` still
+works). `lens.debugView = 'velocity' | 'reactive' | 'trust'` (demo: `?lensdebug=velocity`)
+shows the buffers.
 
 ## Knobs
 
-`lens.taa`: `enabled, sharpness, maxWeight, clipGamma, antiFlicker, specularClip, reactive,
-disocclusion, objectMotion, phases, lockThreshold, lockFrames, mipBias`.
+`lens.taa`: `enabled, sharpness (0.6), upscaleSharpening (0.8), kernelSharpness (2), lowQuality,
+maxWeight, clipGamma, antiFlicker, specularClip, reactive, disocclusion, objectMotion (forwards to
+pipeline.velocity.objectMotion), phases, lockThreshold, lockFrames, mipBias`. `lens.debugView`,
+`lens.setQualityTier(tier)`, `lens.qualityTier`.
 `lens.dof`: `enabled, autofocus, focusPoint, focusDistance, focusSpeed, fStop, focalLength,
 sensorHeight, maxRadius, samples`. `lens.motionBlur`: `enabled, shutter, referenceFps, samples,
 maxRadius`. `lens.exposure`: `auto, strength, compensation, minEv, maxEv, speedUp, speedDown,
@@ -201,6 +229,7 @@ per-pass GPU ms), `lens.timer`.
 - The mip-bias patch only covers built-in materials; custom shaders can declare
   `uniform float lensMipBias;` and use it.
 - `lens.exposure.auto` on top of Atmos's analytic exposure should use `strength < 1`.
-- GPU timers: queries cannot nest. Lens never starts a query while one is open, but Atmos's and
-  Lumina's profilers do not check, so an outer frame-level query must not be active while they
-  time (the demo pauses them on frames where it measures whole frames).
+- GPU timers: queries cannot nest. Lens never starts a query while one is open. Core's
+  governor timer (`GpuFrameTimer`) multiplexes around other TIME_ELAPSED queries, so plugin
+  profilers keep working while `autoQuality` runs (lightly tested with Lumina/Atmos profilers).
+- Alpha-tested foliage swaying in a vertex shader has camera-only vectors and relies on clipping.

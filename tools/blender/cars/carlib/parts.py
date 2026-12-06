@@ -92,8 +92,11 @@ def glazing(name, F, chart, frame, panes, coll, frame_depth=0.0065, glass_depth=
             chamfer=0.0018, frame_mat='CarTrim', h=0.03):
     """Window opening: body cutter (with painted chamfer), black surround floor, glass panes
     standing proud of the surround with a dark edge band. Returns (cutter, [objects])."""
-    cutter = prism_cutter(F, chart, frame, depth=cut_depth, chamfer=chamfer, step=0.006)
-    P, T, N = patch(F, chart, frame, offset=frame_depth, h=h, normal_offset=False)
+    # the opening goes right through the shell (its floor faces are tagged CarHole and deleted after
+    # the boolean) and the black surround is only a frame ring, so the cabin shows through the glass
+    V_, F_, M_ = prism_cutter(F, chart, frame, depth=cut_depth, chamfer=chamfer, step=0.006, mat_inner=2)
+    cutter = (V_, F_, M_, ('CarTrim', 'CarPaint', 'CarHole'))
+    P, T, N = patch(F, chart, frame, offset=frame_depth, h=h, normal_offset=False, holes=[np.asarray(p_) for p_ in panes])
     objs = [obj_from_tris(f'{name}_surround', P, T, N, coll, frame_mat)]
     glass = []
     for i, pane in enumerate(panes):

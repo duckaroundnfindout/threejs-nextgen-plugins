@@ -35,6 +35,8 @@ import {
   NearestFilter,
   NoBlending,
   NoToneMapping,
+  RGBFormat,
+  UnsignedInt101111Type,
   OrthographicCamera,
   PerspectiveCamera,
   RGBAFormat,
@@ -47,7 +49,10 @@ import {
   WebGLRenderTarget,
   WebGLRenderer,
 } from 'three';
-import type { IUniform, Material, Object3D } from 'three';
+import type { Material, Object3D } from 'three';
+import { FullscreenPass } from './fullscreen';
+import { VelocityBuffer } from './velocity';
+import { QualityGovernor, type AutoQualityOptions, type QualityScalable, type QualityTier } from './quality';
 
 // ---------------------------------------------------------------------------------------------
 // Frame context + effect interface
@@ -120,6 +125,17 @@ export interface FrameContext {
   sceneColor: Texture;
 
   /**
+   * Shared per-pixel motion vectors (see `VelocityBuffer` in velocity.ts for the full contract),
+   * internal resolution, RGBA16F, nearest:
+   *   xy = currentUv - previousUv (both unjittered, uv units), z = previous-frame linear view depth,
+   *   w  = 1 where object motion was rasterised (0 = camera motion only).
+   * Present when any enabled effect sets `needsVelocity` (else null). During `render()` it is this
+   * frame's; during `prepare()` it is the PREVIOUS frame's (`velocityIsCurrent` false).
+   */
+  velocityTexture: Texture | null;
+  velocityIsCurrent: boolean;
+
+  /**
    * Blackboard for cross-plugin data. Plugins publish well-known keys so others can consume
    * them without importing each other. Reserved keys:
    *   'sunDirection'  Vector3  unit vector pointing TOWARDS the sun/moon (world space)
@@ -135,6 +151,11 @@ export interface Effect {
   enabled: boolean;
   /** Ask the pipeline for a depth-only prepass so `prepare()` can use current-frame depth. */
   needsDepthPrepass?: boolean;
+  /**
+   * Ask the pipeline for the shared velocity buffer (`ctx.velocityTexture`), built after the main
+   * pass. Any effect may request it; it is built once per frame however many ask.
+   */
+  needsVelocity?: boolean;
   /** Called when the internal resolution changes. */
   setSize?(width: number, height: number): void;
   /** Runs before the main scene render (update volumes, shadow masks, uniforms on materials...). */
@@ -152,6 +173,11 @@ export interface Effect {
    */
   getJitter?(ctx: FrameContext, out: Vector2): boolean;
   /**
+   * Optional (QualityScalable): called with the pipeline's quality tier whenever it is set
+   * (`pipeline.setQualityTier`, `pipeline.autoQuality`). See quality.ts.
+   */
+  setQualityTier?(tier: QualityTier): void;
+  /**
    * Optional: this effect is an upscaler. Its `render()` receives an `output` target at OUTPUT
    * (canvas) resolution, and every later post effect runs at output resolution: for those,
    * `ctx.width/height` (and `setSize`) describe the colour chain, while depth / G-buffer textures
@@ -161,93 +187,19 @@ export interface Effect {
   dispose(): void;
 }
 
-// ---------------------------------------------------------------------------------------------
-// Fullscreen pass helper
-// ---------------------------------------------------------------------------------------------
-
-const FS_VERT = /* glsl */ `
-precision highp float;
-in vec3 position;
-in vec2 uv;
-out vec2 vUv;
-void main() {
-  vUv = uv;
-  gl_Position = vec4(position.xy, 0.0, 1.0);
-}`;
-
-const FS_HEADER = /* glsl */ `
-precision highp float;
-precision highp int;
-precision highp sampler2D;
-precision highp sampler3D;
-precision highp sampler2DArray;
-in vec2 vUv;
-`;
-
-let fsGeometry: BufferGeometry | null = null;
-const fsCamera = new OrthographicCamera(-1, 1, 1, -1, 0, 1);
-
-function fullscreenGeometry(): BufferGeometry {
-  if (!fsGeometry) {
-    fsGeometry = new BufferGeometry();
-    fsGeometry.setAttribute('position', new Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3));
-    fsGeometry.setAttribute('uv', new Float32BufferAttribute([0, 0, 2, 0, 0, 2], 2));
-  }
-  return fsGeometry;
-}
-
-export interface FullscreenPassOptions {
-  /**
-   * GLSL ES 3.00 fragment body. A header with precision qualifiers and `in vec2 vUv;` is
-   * prepended for you. Declare your own outputs, e.g. `out vec4 fragColor;` (or several
-   * `layout(location = n) out ...` for MRT).
-   */
-  fragmentShader: string;
-  uniforms?: Record<string, IUniform>;
-  defines?: Record<string, string | number | boolean>;
-  /** Optional blending override (default: NoBlending, no depth test/write). */
-  configure?(material: RawShaderMaterial): void;
-}
-
-/** One big triangle + a RawShaderMaterial. The workhorse of every screen-space effect. */
-export class FullscreenPass {
-  readonly material: RawShaderMaterial;
-  readonly uniforms: Record<string, IUniform>;
-  private readonly mesh: Mesh;
-
-  constructor(options: FullscreenPassOptions) {
-    this.uniforms = options.uniforms ?? {};
-    this.material = new RawShaderMaterial({
-      glslVersion: GLSL3,
-      vertexShader: FS_VERT,
-      fragmentShader: FS_HEADER + options.fragmentShader,
-      uniforms: this.uniforms,
-      defines: options.defines ?? {},
-      depthTest: false,
-      depthWrite: false,
-      blending: NoBlending,
-      toneMapped: false,
-    });
-    options.configure?.(this.material);
-    this.mesh = new Mesh(fullscreenGeometry(), this.material);
-    this.mesh.frustumCulled = false;
-  }
-
-  /** Render into `target` (null = canvas). Does not clear unless `clear` is true. */
-  render(renderer: WebGLRenderer, target: WebGLRenderTarget | null, clear = false): void {
-    const prevTarget = renderer.getRenderTarget();
-    const prevAutoClear = renderer.autoClear;
-    renderer.autoClear = clear;
-    renderer.setRenderTarget(target);
-    renderer.render(this.mesh, fsCamera);
-    renderer.setRenderTarget(prevTarget);
-    renderer.autoClear = prevAutoClear;
-  }
-
-  dispose(): void {
-    this.material.dispose();
-  }
-}
+export { FullscreenPass, type FullscreenPassOptions } from './fullscreen';
+export { VelocityBuffer, type VelocityProvider, type VelocityStats } from './velocity';
+export {
+  QUALITY_TIERS,
+  QualityGovernor,
+  detectGpuTier,
+  type QualityTier,
+  type QualityScalable,
+  type GpuTierInfo,
+  type AutoQualityOptions,
+  type QualityGovernorStats,
+} from './quality';
+export { GpuFrameTimer } from './gputimer';
 
 // ---------------------------------------------------------------------------------------------
 // Shared GLSL
@@ -506,9 +458,16 @@ export class NextGenPipeline {
   maxRenderScale: number;
   /** When false the pipeline is bypassed entirely: plain `renderer.render(scene, camera)`. */
   enabled = true;
+  /**
+   * Shared motion vectors, built after the main pass when an enabled effect sets `needsVelocity`.
+   * Settings: `velocity.objectMotion` (draw moving objects; false = camera motion only).
+   */
+  readonly velocity = new VelocityBuffer();
 
   /** Milliseconds, exponentially smoothed CPU frame time as seen by the pipeline. */
   frameTimeMs = 16.7;
+  /** The automatic quality governor, when `autoQuality()` was called. */
+  qualityGovernor: QualityGovernor | null = null;
 
   private readonly samples: number;
   private readonly gbuffer: boolean;
@@ -535,6 +494,12 @@ export class NextGenPipeline {
   private hasPrevViewProjection = false;
   private readonly swapped: Array<[Mesh, Material | Material[]]> = [];
   private readonly hidden: Object3D[] = [];
+  private readonly active: Effect[] = [];
+  private readonly post: Effect[] = [];
+  private readonly scalables = new Set<QualityScalable>();
+  private tier: QualityTier = 'high';
+  private tierSet = false;
+  private hdr: 'rgba16f' | 'rg11b10f' = 'rgba16f';
 
   constructor(renderer: WebGLRenderer, options: PipelineOptions = {}) {
     if (!renderer.capabilities.isWebGL2) throw new Error('@threejs-nextgen requires WebGL2');
@@ -597,12 +562,15 @@ export class NextGenPipeline {
       outputWidth: 1,
       outputHeight: 1,
       sceneColor: this.sceneTarget.texture,
+      velocityTexture: null,
+      velocityIsCurrent: false,
       shared: this.shared,
     };
   }
 
   addEffect<T extends Effect>(effect: T): T {
     this.effects.push(effect);
+    if (this.tierSet) effect.setQualityTier?.(this.tier);
     if (this.width > 0) {
       effect.setSize?.(this.width, this.height);
       this.effectSizes.set(effect, this.width * 65536 + this.height);
@@ -616,6 +584,72 @@ export class NextGenPipeline {
     this.effectSizes.delete(effect);
   }
 
+  // -- quality tiers ---------------------------------------------------------------------------
+
+  /**
+   * Hold `targetFps` automatically (see quality.ts): detects the GPU tier at startup, then drives
+   * `renderScale` and steps the quality tier of every QualityScalable (effects implementing
+   * `setQualityTier`, plus objects passed to `registerScalable`). Replaces `targetFps`.
+   * Call again to change options; `qualityGovernor.dispose()` (or `autoQuality(false)`) stops it.
+   */
+  autoQuality(options: AutoQualityOptions | false = {}): QualityGovernor | null {
+    this.qualityGovernor?.dispose();
+    this.qualityGovernor = options === false ? null : new QualityGovernor(this, options);
+    return this.qualityGovernor;
+  }
+
+  /** Add a non-effect QualityScalable (e.g. a Horde instance). Applies the current tier if set. */
+  registerScalable(s: QualityScalable): void {
+    this.scalables.add(s);
+    if (this.tierSet) s.setQualityTier(this.tier);
+  }
+
+  unregisterScalable(s: QualityScalable): void {
+    this.scalables.delete(s);
+  }
+
+  get qualityTier(): QualityTier { return this.tier; }
+
+  /**
+   * Apply a tier to the pipeline itself and every scalable. Core's own tier behaviour:
+   * 'potato' stores HDR colour (scene + post chain) as R11G11B10F (half the bandwidth of RGBA16F,
+   * no alpha); other tiers RGBA16F.
+   */
+  setQualityTier(tier: QualityTier): void {
+    this.tier = tier;
+    this.tierSet = true;
+    this.hdrFormat = tier === 'potato' && this.renderer.extensions.has('EXT_color_buffer_float') ? 'rg11b10f' : 'rgba16f';
+    for (const e of this.effects) e.setQualityTier?.(tier);
+    for (const s of this.scalables) s.setQualityTier(tier);
+  }
+
+  /** True when an enabled upscaler effect (e.g. Lens) is installed. */
+  hasUpscaler(): boolean {
+    for (const e of this.effects) if (e.enabled && e.upscaler) return true;
+    return false;
+  }
+
+  /**
+   * HDR colour storage of the scene target and the post-chain ping-pong targets. 'rg11b10f'
+   * (R11G11B10F, 32 bpp, no alpha) halves their bandwidth; 'rgba16f' (default) keeps alpha.
+   */
+  get hdrFormat(): 'rgba16f' | 'rg11b10f' { return this.hdr; }
+  set hdrFormat(f: 'rgba16f' | 'rg11b10f') {
+    if (f === this.hdr) return;
+    this.hdr = f;
+    const apply = (t: Texture) => {
+      t.type = f === 'rg11b10f' ? UnsignedInt101111Type : HalfFloatType;
+      t.format = f === 'rg11b10f' ? RGBFormat : RGBAFormat;
+    };
+    // reallocate: dispose releases the GL objects, three recreates them with the new format
+    apply(this.sceneTarget.texture);
+    this.sceneTarget.dispose();
+    for (const t of [...(this.pingPong ?? []), ...(this.pingPongOut ?? [])]) {
+      apply(t.texture);
+      t.dispose();
+    }
+  }
+
   getEffect<T extends Effect>(name: string): T | undefined {
     return this.effects.find((e) => e.name === name) as T | undefined;
   }
@@ -627,6 +661,8 @@ export class NextGenPipeline {
 
   render(scene: Scene, camera: PerspectiveCamera): void {
     const renderer = this.renderer;
+    const gov = this.qualityGovernor;
+    gov?.beginFrame();
     const now = performance.now();
     const deltaMs = Math.min(now - this.lastTime, 250);
     this.lastTime = now;
@@ -636,6 +672,7 @@ export class NextGenPipeline {
     if (!this.enabled) {
       renderer.setRenderTarget(null);
       renderer.render(scene, camera);
+      gov?.endFrame();
       return;
     }
 
@@ -705,8 +742,18 @@ export class NextGenPipeline {
     this.hasPrevViewProjection = true;
     ctx.invViewProjection.copy(ctx.viewProjection).invert();
 
-    const active = this.effects.filter((e) => e.enabled);
+    const active = this.active;
+    active.length = 0;
+    let needsPrepass = false, needsVelocity = false;
+    for (const e of this.effects) {
+      if (!e.enabled) continue;
+      active.push(e);
+      if (e.needsDepthPrepass) needsPrepass = true;
+      if (e.needsVelocity) needsVelocity = true;
+    }
     this.resizeEffects();
+    ctx.velocityTexture = needsVelocity && this.velocity.valid ? this.velocity.texture : null;
+    ctx.velocityIsCurrent = false;
 
     const prevToneMapping = renderer.toneMapping;
     const prevAutoClear = renderer.autoClear;
@@ -716,7 +763,7 @@ export class NextGenPipeline {
     if (this.gbuffer) scene.traverseVisible(patchVisit);
 
     // 1. optional depth prepass
-    if (active.some((e) => e.needsDepthPrepass)) {
+    if (needsPrepass) {
       this.renderDepthPrepass(scene, camera);
       ctx.depthTexture = this.prepassTarget!.depthTexture as DepthTexture;
       ctx.depthIsCurrent = true;
@@ -734,9 +781,19 @@ export class NextGenPipeline {
     ctx.depthTexture = this.sceneTarget.depthTexture as DepthTexture;
     ctx.depthIsCurrent = true;
 
+    // 3b. shared motion vectors (camera still jittered, depth = main pass)
+    if (needsVelocity) {
+      ctx.velocityTexture = this.velocity.render(ctx);
+      ctx.velocityIsCurrent = true;
+    } else {
+      this.velocity.valid = false;
+    }
+
     // 4. post chain
     let input: Texture = this.sceneTarget.texture;
-    const post = active.filter((e) => e.render);
+    const post = this.post;
+    post.length = 0;
+    for (const e of active) if (e.render) post.push(e);
     if (post.length > 0) {
       let pp = this.ensurePingPong();
       let i = 0;
@@ -794,15 +851,18 @@ export class NextGenPipeline {
     renderer.autoClear = prevAutoClear;
     renderer.setRenderTarget(null);
     this.frame++;
+    gov?.endFrame();
   }
 
   dispose(): void {
+    this.qualityGovernor?.dispose();
     for (const e of this.effects) e.dispose();
     this.sceneTarget.dispose();
     this.prepassTarget?.dispose();
     this.pingPong?.forEach((t) => t.dispose());
     this.pingPongOut?.forEach((t) => t.dispose());
     this.outputPass.dispose();
+    this.velocity.dispose();
     this.depthMaterials.forEach((m) => m.dispose());
   }
 
@@ -834,9 +894,10 @@ export class NextGenPipeline {
   }
 
   private makeColorTarget(w: number, h: number): WebGLRenderTarget {
+    const small = this.hdr === 'rg11b10f';
     return new WebGLRenderTarget(w, h, {
-      type: HalfFloatType,
-      format: RGBAFormat,
+      type: small ? UnsignedInt101111Type : HalfFloatType,
+      format: small ? RGBFormat : RGBAFormat,
       minFilter: LinearFilter,
       magFilter: LinearFilter,
       depthBuffer: false,

@@ -345,7 +345,7 @@ Object.assign(window as unknown as Record<string, unknown>, {
 // GUI
 // ------------------------------------------------------------------------------------------
 gui.add(params, 'lumina').name('Lumina (A/B)').onChange((v: boolean) => { lumina.enabled = v; });
-gui.add(params, 'quality', ['low', 'medium', 'high', 'ultra']).onChange((v: QualityTier) => { lumina.quality = v; });
+gui.add(params, 'quality', ['potato', 'low', 'medium', 'high', 'ultra']).onChange((v: QualityTier) => { lumina.quality = v; });
 gui.add(params, 'view', ['none', 'ao', 'gi', 'reflections', 'shadows', 'df', 'radiance', 'reflectionRaw']).name('debug view').onChange((v: DebugView) => { lumina.debugView = v; });
 gui.add(params, 'time', 0, 1, 0.001).name('time of day').onChange(updateSun);
 gui.add(params, 'night').onChange(updateSun);

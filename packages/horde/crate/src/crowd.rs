@@ -235,6 +235,13 @@ pub struct Crowd {
     pub last_k: Vec<u16>,
     pub lod: Vec<u8>,
     pub out: Vec<f32>,
+    /// Previous-frame instance records, same layout/order as `out` (for motion vectors):
+    /// (x, y, z, yaw) (rowA, rowB, weight|flags, tint|scale) as emitted by the previous cull.
+    pub pout: Vec<f32>,
+    /// Per slot: last emitted record + the cull index it was emitted in.
+    pub lrec: Vec<f32>,
+    pub lseen: Vec<u32>,
+    pub cull_frame: u32,
     pub counts: [u32; MAX_ARCH * MAX_LOD],
     pub nregions: usize,
     pub grid: Grid,
@@ -357,6 +364,10 @@ impl Crowd {
             last_k: vec![1; cap],
             lod: vec![0; cap],
             out: Vec::new(),
+            pout: Vec::new(),
+            lrec: vec![0.0; cap * REC],
+            lseen: vec![u32::MAX; cap],
+            cull_frame: 0,
             counts: [0; MAX_ARCH * MAX_LOD],
             nregions: 0,
             grid: Grid::new(min_x, min_z, max_x, max_z, cell),
@@ -389,6 +400,7 @@ impl Crowd {
         }
         self.nregions = r;
         self.out = vec![0.0; r.max(1) * self.cap * REC];
+        self.pout = vec![0.0; r.max(1) * self.cap * REC];
     }
 
     fn next_rand(&mut self) -> u32 {
@@ -423,6 +435,7 @@ impl Crowd {
         };
         let s = self.n;
         self.n += 1;
+        self.lseen[s] = u32::MAX;
         self.id_to_slot[id as usize] = s as u32;
         self.slot_to_id[s] = id;
         let mut seed = self.next_rand() | 1;
@@ -508,8 +521,9 @@ impl Crowd {
         mv!(
             x, z, y, px, pz, yaw, pyaw, vx, vz, scale, radius, pref, tint, arch, flags, bcy, brad,
             beh, phase, timer, gx, gz, navf, poi, stuck, rng, fx, fz, face, ca, cb, ta, tb, ra, rb,
-            la, lb, fade, fade_rate, act, act_left, loco, var_rate, simk, last_tick, last_k, lod
+            la, lb, fade, fade_rate, act, act_left, loco, var_rate, simk, last_tick, last_k, lod, lseen
         );
+        self.lrec.copy_within(s * REC..s * REC + REC, d * REC);
         self.grid_n = usize::MAX;
         let id = self.slot_to_id[s];
         self.slot_to_id[d] = id;
@@ -1439,6 +1453,12 @@ impl Crowd {
 
     pub fn cull(&mut self, fr: &Frustum, cam: [f32; 3], alpha: f32) {
         self.last_alpha = alpha;
+        self.cull_frame = self.cull_frame.wrapping_add(1);
+        if self.cull_frame == u32::MAX {
+            self.cull_frame = 0;
+        }
+        let cf = self.cull_frame;
+        let pcf = cf.wrapping_sub(1);
         for c in self.counts.iter_mut() {
             *c = 0;
         }
@@ -1464,6 +1484,9 @@ impl Crowd {
         let tick = self.tick;
         let mut visible = 0u32;
         let out = &mut self.out;
+        let pout = &mut self.pout;
+        let lrec = &mut self.lrec;
+        let lseen = &mut self.lseen;
 
         let mut base = 0usize;
         while base < n {
@@ -1547,14 +1570,17 @@ impl Crowd {
                 let wq = (w * 1023.0 + 0.5) as u32 + 1024 * flags;
                 let sq = (((self.scale[s] - 0.5) / 1.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
                 let tq = pack565(self.tint[s]) | (sq << 16);
-                out[o] = ix[j];
-                out[o + 1] = self.y[s];
-                out[o + 2] = iz[j];
-                out[o + 3] = yaw;
-                out[o + 4] = row_a;
-                out[o + 5] = row_b;
-                out[o + 6] = wq as f32;
-                out[o + 7] = tq as f32;
+                let rec = [ix[j], self.y[s], iz[j], yaw, row_a, row_b, wq as f32, tq as f32];
+                out[o..o + REC].copy_from_slice(&rec);
+                let l = s * REC;
+                if lseen[s] == pcf {
+                    pout[o..o + REC].copy_from_slice(&lrec[l..l + REC]);
+                } else {
+                    // not drawn last frame (spawned, teleported, entered the view): no motion
+                    pout[o..o + REC].copy_from_slice(&rec);
+                }
+                lrec[l..l + REC].copy_from_slice(&rec);
+                lseen[s] = cf;
             }
             base += 4;
         }
@@ -1880,6 +1906,36 @@ mod tests {
         c.lod[s] = 255;
         c.cull(&fr, [0.0, 0.0, 0.0], 0.0);
         assert_eq!(c.lod[s], 1);
+    }
+
+    #[test]
+    fn prev_records_follow_agents_across_compaction() {
+        let mut c = test_crowd(16);
+        for i in 0..4 {
+            c.spawn(0, i as f32, 0.0, 0.0, 0.0, 1.0, 0, 0.3, 0.0);
+        }
+        let fr = Frustum::everything();
+        c.cull(&fr, [0.0, 0.0, 0.0], 0.0);
+        // first frame: no history -> previous == current
+        assert_eq!(c.pout[0..REC], c.out[0..REC]);
+        // move agent 1, despawn agent 0 (slot compaction), cull again
+        let s1 = c.slot(1).unwrap();
+        c.x[s1] = 1.5;
+        c.px[s1] = 1.5;
+        c.despawn(0);
+        c.cull(&fr, [0.0, 0.0, 0.0], 0.0);
+        let n = c.counts[0] as usize;
+        let mut found = false;
+        for k in 0..n {
+            let o = k * REC;
+            if (c.out[o] - 1.5).abs() < 1e-6 {
+                assert!((c.pout[o] - 1.0).abs() < 1e-6, "previous x of the moved agent");
+                found = true;
+            } else {
+                assert_eq!(c.out[o], c.pout[o], "static agents have no motion");
+            }
+        }
+        assert!(found);
     }
 
     #[test]

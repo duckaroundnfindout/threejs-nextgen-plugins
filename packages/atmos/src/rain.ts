@@ -389,8 +389,17 @@ export class RainSystem {
   readonly splashes: Mesh;
   /** fall speed m/s */
   fallSpeed = 8.5;
-  /** shutter for streak length, s */
+  /** minimum shutter for streak length, s */
   streak = 1 / 38;
+  /**
+   * Streaks also span this fraction of the frame interval (smoothed), so at low or uneven frame
+   * rates a drop's streak in one frame joins its streak in the next and rain stays continuous
+   * lines instead of strobing dashes; at high frame rates the shutter above dominates. 0 = fixed
+   * shutter (old behaviour). Streak length is a time, never a frame count.
+   */
+  frameBlur = 1;
+  private lastTime = -1;
+  private frameDt = 1 / 60;
   dropWidth = 0.003;
   opacity = 0.5;
   splashesEnabled = true;
@@ -461,7 +470,10 @@ export class RainSystem {
     vel.set(windX * 0.6, -this.fallSpeed, windZ * 0.6);
     (this.occlusion.uniforms.uRainSlant.value as Vector2).set(vel.x / this.fallSpeed, vel.z / this.fallSpeed);
     this.dropU.uAmount.value = amount;
-    this.dropU.uStreak.value = this.streak;
+    const dt = this.lastTime >= 0 ? time - this.lastTime : 0;
+    this.lastTime = time;
+    if (dt > 0 && dt < 0.25) this.frameDt += (dt - this.frameDt) * 0.15;
+    this.dropU.uStreak.value = Math.max(this.streak, Math.min(this.frameDt * this.frameBlur, 1 / 12));
     this.dropU.uDropWidth.value = this.dropWidth;
     this.dropU.uTime.value = time;
     this.splashU.uAmount.value = this.splashesEnabled ? Math.min(1, amount * 1.3) : 0;

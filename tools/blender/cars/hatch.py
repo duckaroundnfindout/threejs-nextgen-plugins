@@ -539,6 +539,11 @@ PAINT = (0.62, 0.02, 0.035)
 MAT_TUNE = {'CarRim': dict(base=(0.78, 0.79, 0.81), metallic=0.9, rough=0.24)}       # machined face
 BUILDERS = (build_glazing, build_front, build_rear, build_extras)
 
+# five-seat cabin: buckets, a rear bench and a parcel shelf over the boot
+CABIN = dict(x0=0.94, x1=-1.80, floor=0.30, seats=[(-0.28, 0.37, 0.56, 'seat'), (-0.28, -0.37, 0.56, 'seat'),
+                                                   (-1.12, 0.0, 0.58, 'bench')],
+             dash=(0.42, 0.99), drive=1, head=(0.10, -1.40, 0.56), shelf=(-1.48, 1.03), dash_hw=0.74)
+
 
 def wheel_spec():
     """225/40 R18 (640 mm), twin five-spoke."""

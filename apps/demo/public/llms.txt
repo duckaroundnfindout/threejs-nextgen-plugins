@@ -1,6 +1,6 @@
 # threejs-nextgen-plugins
 
-> Rendering plugins for three.js `WebGLRenderer` (WebGL2, three r187): virtualized geometry (Strata), real-time GI / shadows / reflections / many lights (Lumina), sky + weather + wet surfaces (Atmos), crowds (Horde), TAA + temporal upscaling + camera effects (Lens), procedural weathered materials + decals (Patina). TypeScript, with Rust/WASM for CPU-heavy work. MIT.
+> Rendering plugins for three.js `WebGLRenderer` (WebGL2, three r187): virtualized geometry (Strata), real-time GI / shadows / reflections / many lights (Lumina), sky + weather + wet surfaces (Atmos), crowds (Horde), TAA + temporal upscaling + camera effects (Lens), procedural weathered materials + decals (Patina), terrain + grass + forests (Verdant). TypeScript, with Rust/WASM for CPU-heavy work. MIT.
 
 This file is written for AI coding agents. It gives the facts needed to install and wire the plugins correctly. Each package README has the full API, algorithms, numbers and limitations.
 
@@ -45,6 +45,7 @@ To use the plugins in another project, make that project part of a pnpm workspac
 | atmos | `@threejs-nextgen/atmos` | Sky, volumetric clouds, fog, rain, wet surfaces and puddles, time of day, bloom | `packages/atmos/README.md` |
 | horde | `@threejs-nextgen/horde` | Tens of thousands of animated, steered characters | `packages/horde/README.md` |
 | lens | `@threejs-nextgen/lens` | TAA, temporal upscaling, depth of field, motion blur, grading | `packages/lens/README.md` |
+| verdant | `@threejs-nextgen/verdant` | Eroded terrain, wind-blown grass and forests generated in WASM | `packages/verdant/README.md` |
 | patina | `@threejs-nextgen/patina` | Procedural PBR surfaces without UVs or textures, decals, car paint | `packages/patina/README.md` |
 
 ## Full setup (copy and trim)
@@ -104,6 +105,8 @@ renderer.setAnimationLoop(() => {
 - Or add lights directly: `lumina.lights.add({ type: 'spot', position, direction, angle, intensity, radius, range, parent })`. Up to 256 per frame.
 - Emissive materials light the scene; no extra setup.
 - Per-object flags in `userData`: `luminaIgnore` (exclude from the voxel scene), `luminaDynamic` (moves every frame), `luminaProxyGeometry` (cheaper stand-in).
+- Moving things (characters, vehicles) get AO and soft shadows from analytic occluders: `lumina.occluders.capsule(...)` / `.sphere` / `.box`, or per instance with `mesh.userData.luminaOccluder = { type: 'capsule', radius, height }` on an `InstancedMesh`. Horde crowds register themselves. Up to 512 per frame.
+- `quality: 'potato' | 'low' | 'medium' | 'high'`.
 - Debug: `lumina.debugView = 'gi' | 'ao' | 'reflections' | 'shadows' | 'lights' | 'none'`.
 
 ### Atmos
@@ -123,7 +126,17 @@ renderer.setAnimationLoop(() => {
 ### Lens
 - `lens.dof.enabled`, `lens.motionBlur.enabled`, `lens.film.vignette`, `lens.grading.lut = createLookLut('tealOrange')`.
 - Call `lens.reset()` on camera cuts. `lens.setTargetFps(120)` enables dynamic resolution.
-- Crowds and skinned meshes only get camera motion vectors and can smear.
+- Motion vectors cover rigid, instanced and skinned meshes and Horde crowds (pass `Horde.create({ pipeline })`). Morph targets and custom vertex animation get camera-only vectors unless they supply `userData.nextgenVelocity`.
+- Debug: `lens.debugView = 'velocity' | 'reactive' | 'trust'`.
+
+### Verdant
+- `const verdant = await Verdant.create(pipeline, scene, { quality: 'medium', seed, size: 4096, water: 100 })`; quality is `potato | low | medium | high` and fixed at create.
+- Call `verdant.update(camera, dt)` every frame. `verdant.heightAt(x, z)` and `normalAt` place your own objects; `verdant.patchMaterial(mat)` gives them terrain and tree shadows and wind.
+- The terrain is not in Lumina's voxel volume.
+
+### Automatic quality (core)
+- `pipeline.autoQuality({ targetFps: 60 })` picks a starting tier from the GPU (`detectGpuTier(renderer)`) and then adjusts render scale and tier (`potato low medium high ultra`) to hold the frame rate. `pipeline.setQualityTier(tier)` sets it by hand; `autoQuality(false)` stops it.
+- Tier thresholds are calibrated on one desktop GPU only.
 
 ### Patina
 - `patina.surface(kind, { wear, color, scale, projection: 'triplanar' | 'top' })` returns a `MeshStandardMaterial`. Kinds: `asphalt concrete kerb pavers brick plaster paintedMetal corrugated rust planks tiles gravel grass`.
@@ -144,7 +157,7 @@ renderer.setAnimationLoop(() => {
 ## Repository layout
 
 - `packages/<name>/src` TypeScript, `packages/<name>/crate` Rust, `packages/<name>/wasm` built module.
-- `apps/demo` Vite multi-page demo site (`showcase`, `strata`, `lumina`, `atmos`, `horde`, `lens`, `patina`).
+- `apps/demo` Vite multi-page demo site (`showcase`, `canyon`, `verdant`, `strata`, `lumina`, `atmos`, `horde`, `lens`, `patina`).
 - `scripts/shot.mjs` headless screenshot + stats tool; `scripts/build-wasm.mjs` rebuilds WASM.
 - `CONTRIBUTING-AGENTS.md` conventions for agents changing this repository.
 - Commands: `pnpm dev`, `pnpm typecheck`, `pnpm build:wasm`, `pnpm --filter demo build`.

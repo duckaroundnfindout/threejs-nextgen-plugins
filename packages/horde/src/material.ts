@@ -17,23 +17,11 @@ export interface SkinUniforms {
   hordeDebug: IUniform<number>;
 }
 
-const SKIN_VERTEX_PARS = /* glsl */ `
+const BONE_FUNCS = /* glsl */ `
 uniform highp sampler2D hordeBones;
 uniform vec2 hordeBoneTexel;
-uniform int hordeDebug;
-attribute vec4 hordeI0;
-attribute vec4 hordeI1;
 attribute vec4 hordeJoints;
 attribute vec4 hordeWeights;
-#ifdef HORDE_COLOR
-attribute vec4 hordeColor;
-varying vec3 vHordeColor;
-varying vec3 vHordeEmissive;
-#endif
-mat4 hordeSkinMat;
-mat3 hordeRot;
-vec3 hordeOrigin;
-float hordeScale;
 mat4 hordeBoneAt(float j, float row) {
   // 3 texels = 3 rows of a 3x4 matrix; v sits between two frames -> free bilinear frame blend
   float u = (j * 3.0 + 0.5) * hordeBoneTexel.x;
@@ -54,6 +42,21 @@ mat4 hordePose(float row) {
   }
   return m;
 }
+`;
+
+const SKIN_VERTEX_PARS = BONE_FUNCS + /* glsl */ `
+uniform int hordeDebug;
+attribute vec4 hordeI0;
+attribute vec4 hordeI1;
+#ifdef HORDE_COLOR
+attribute vec4 hordeColor;
+varying vec3 vHordeColor;
+varying vec3 vHordeEmissive;
+#endif
+mat4 hordeSkinMat;
+mat3 hordeRot;
+vec3 hordeOrigin;
+float hordeScale;
 void hordeSetup() {
   uint wf = uint(hordeI1.z + 0.5);
   float w = float(wf & 1023u) / 1023.0;
@@ -99,6 +102,33 @@ objectTangent = hordeRot * (mat3(hordeSkinMat) * objectTangent);
 `;
 const SKIN_POSITION = /* glsl */ `
 transformed = hordeOrigin + hordeRot * ((hordeSkinMat * vec4(transformed, 1.0)).xyz * hordeScale);
+`;
+
+/**
+ * Velocity vertex shader for skinned crowds (core `VelocityProvider`): skins the vertex with this
+ * frame's instance record (hordeI0/I1) and with the previous frame's (hordeP0/P1, written by the
+ * WASM cull in the same compacted order), so both the root motion and the animated pose produce
+ * true per-pixel motion vectors.
+ */
+export const SKIN_VELOCITY_VERT = BONE_FUNCS + /* glsl */ `
+attribute vec4 hordeI0;
+attribute vec4 hordeI1;
+attribute vec4 hordeP0;
+attribute vec4 hordeP1;
+vec3 hordeSkinPos(vec4 i0, vec4 i1, vec3 p) {
+  uint wf = uint(i1.z + 0.5);
+  float w = float(wf & 1023u) / 1023.0;
+  mat4 m = hordePose(i1.x);
+  if (w > 0.0) m = m * (1.0 - w) + hordePose(i1.y) * w;
+  float c = cos(i0.w), s = sin(i0.w);
+  mat3 rot = mat3(c, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, c);
+  uint ts = uint(i1.w + 0.5);
+  float sc = 0.5 + float(ts >> 16u) * (1.5 / 255.0);
+  return i0.xyz + rot * ((m * vec4(p, 1.0)).xyz * sc);
+}
+void main() {
+  nextgenVelocity(hordeSkinPos(hordeI0, hordeI1, position), hordeSkinPos(hordeP0, hordeP1, position));
+}
 `;
 
 // ---------------------------------------------------------------------------------------------

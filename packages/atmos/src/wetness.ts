@@ -106,12 +106,17 @@ const AFTER_NORMAL_MAPS = /* glsl */ `
         float rAmt = puddle + 0.35 * up * wet * (1.0 - puddle);
         // ripple rings are only resolvable near the camera: fade them by the texel/pixel footprint
         // (minified rings alias into dark specks) and replace them by their mean roughness
+        // At grazing angles the footprint is a long thin ellipse: use its geometric mean (rings
+        // stay visible, foreshortened, close to the camera instead of vanishing with the long
+        // axis), and tilt the normal less, since a small slope swings a grazing reflection a lot.
         vec2 fw = fwidth(atmosWP.xz) * (1.7 * 256.0);
-        float rFade = 1.0 - smoothstep(1.2, 3.5, max(fw.x, fw.y));
+        float rFade = 1.0 - smoothstep(1.2, 3.5, sqrt(max(fw.x * fw.y, 1e-8)));
+        float nv = clamp(dot(wN, normalize(cameraPosition - atmosWP)), 0.0, 1.0);
+        float graze = mix(0.35, 1.0, smoothstep(0.05, 0.5, nv));
         roughnessFactor = min(1.0, roughnessFactor + atmosRipple * rAmt * 0.05 * (1.0 - rFade));
         if (rFade > 0.0) {
           vec2 rp = atmosRipples(atmosWP.xz, atmosRipple) * rAmt * rFade;
-          n = normalize(n + vec3(rp.x, 0.0, rp.y) * 0.35);
+          n = normalize(n + vec3(rp.x, 0.0, rp.y) * (0.35 * graze));
           roughnessFactor = min(1.0, roughnessFactor + length(rp) * 0.05);
         }
       }

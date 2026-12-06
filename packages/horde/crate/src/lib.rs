@@ -181,6 +181,12 @@ pub unsafe extern "C" fn crowd_out(h: *mut Crowd) -> *mut f32 {
     c(h).out.as_mut_ptr()
 }
 
+/// Previous-frame instance records (same layout and order as `crowd_out`), for motion vectors.
+#[no_mangle]
+pub unsafe extern "C" fn crowd_prev_out(h: *mut Crowd) -> *mut f32 {
+    c(h).pout.as_mut_ptr()
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn crowd_counts(h: *mut Crowd) -> *mut u32 {
     c(h).counts.as_mut_ptr()
@@ -342,6 +348,7 @@ pub unsafe extern "C" fn crowd_set_transform(
 ) {
     let cr = c(h);
     if let Some(s) = cr.slot(id) {
+        cr.lseen[s] = u32::MAX; // teleport: no motion vector this frame
         cr.x[s] = x;
         cr.px[s] = x;
         cr.z[s] = z;
@@ -365,6 +372,7 @@ pub unsafe extern "C" fn crowd_warp_to_goal(h: *mut Crowd, id: u32, jitter: f32)
         let jz = (rng::rand01(&mut rng) - 0.5) * jitter;
         cr.rng[s] = rng;
         let (x, z) = (cr.gx[s] + jx, cr.gz[s] + jz);
+        cr.lseen[s] = u32::MAX;
         cr.x[s] = x;
         cr.px[s] = x;
         cr.z[s] = z;

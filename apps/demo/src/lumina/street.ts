@@ -14,6 +14,8 @@
  * URL params: lumina=0  lights=0  lshadows=0  bounce=0  emissive=0  adopt=none  probe=0
  *   quality=low|medium|high|ultra  view=<debug view>  cam=street|curb|high|puddle|car
  *   anim=0  orbit=<rad/s>  strafe=<speed>  refl=0  gi=0  ui=0
+ *   reject=0 (no variance-guided history restart)  vel=1 (request core motion vectors)
+ *   walkers=<n> (pedestrians: one InstancedMesh + `userData.luminaOccluder` capsules)  occ=0
  */
 import {
   BoxGeometry,
@@ -27,7 +29,9 @@ import {
   Group,
   HalfFloatType,
   HemisphereLight,
+  InstancedMesh,
   LinearMipmapLinearFilter,
+  Matrix4,
   Mesh,
   MeshPhysicalMaterial,
   MeshStandardMaterial,
@@ -336,6 +340,35 @@ for (const [lane, speed, z0, col] of [[-3.4, 9, -40, '#c0c4cc'], [3.4, -7, 30, '
   }
   movers.push({ g, model, lane, speed, z0 });
 }
+// pedestrians: one InstancedMesh, not voxelised (they move), each instance a dynamic capsule
+// occluder (contact AO + soft lamp / headlight shadows) via userData.luminaOccluder
+const nWalk = qn('walkers', 60);
+const walkGeo = new CapsuleGeometry(0.21, 1.2, 4, 12).translate(0, 0.81, 0);
+const walkers = new InstancedMesh(walkGeo, std('#ffffff', 0.7, 0), Math.max(1, nWalk));
+walkers.count = nWalk;
+walkers.userData.luminaIgnore = true;
+walkers.userData.luminaOccluder = { type: 'capsule', radius: 0.22, height: 1.62 };
+walkers.frustumCulled = false;
+const walk = Array.from({ length: nWalk }, (_, i) => ({
+  x: (i & 1 ? 1 : -1) * (ROAD_W / 2 + 0.9 + r() * 2.0), z0: -40 + r() * 80, v: (r() < 0.5 ? -1 : 1) * (0.9 + r() * 0.7), ph: r() * 6.28,
+}));
+const wcol = new Color();
+walk.forEach((_, i) => walkers.setColorAt(i, wcol.setHSL(r(), 0.35, 0.25 + r() * 0.35)));
+scene.add(walkers);
+const wm = new Matrix4();
+function updateWalkers(t: number): void {
+  for (let i = 0; i < nWalk; i++) {
+    const w = walk[i];
+    const z = ((((w.z0 + w.v * t) + 45) % 90) + 90) % 90 - 45;
+    wm.makeTranslation(w.x + 0.05 * Math.sin(t * 7 + w.ph), 0.16, z);
+    walkers.setMatrixAt(i, wm);
+  }
+  walkers.instanceMatrix.needsUpdate = true;
+}
+updateWalkers(0);
+lumina.occluders.enabled = qb('occ', true);
+lumina.temporal.rejection = qb('reject', true);
+lumina.temporal.requestVelocity = qb('vel', false);
 lumina.setScene(scene);
 
 // cube-camera probe as scene.environment (Atmos' job in the showcase)
@@ -363,6 +396,7 @@ const cams: Record<string, [Vector3, Vector3]> = {
   high: [new Vector3(16, 14, 40), new Vector3(0, 0, 8)],
   puddle: [new Vector3(0.8, 0.6, 30), new Vector3(0, 0.6, 0)],
   car: [new Vector3(-3.0, 1.25, 4.2), new Vector3(-5.6, 0.6, 1.6)],
+  walkers: [new Vector3(3.5, 3.2, 27), new Vector3(8.4, 0.2, 17.5)],
 };
 function setCam(k: string): void {
   const [p, t] = cams[k] ?? cams.street;
@@ -372,14 +406,14 @@ function setCam(k: string): void {
 }
 setCam(q.get('cam') ?? 'street');
 
-Object.assign(window as unknown as Record<string, unknown>, { __lumina: lumina, __camera: camera, __controls: controls, __setCam: setCam, __params: params, __pipeline: pipeline, __scene: scene });
+Object.assign(window as unknown as Record<string, unknown>, { __movers: movers, __lumina: lumina, __camera: camera, __controls: controls, __setCam: setCam, __params: params, __pipeline: pipeline, __scene: scene });
 
 // ------------------------------------------------------------------------------------------
 // GUI
 // ------------------------------------------------------------------------------------------
 gui.add(params, 'scene', ['street', 'atrium']).onChange((v: string) => { const u = new URL(location.href); u.searchParams.set('scene', v); location.href = u.href; });
 gui.add(params, 'lumina').name('Lumina (A/B)').onChange((v: boolean) => { lumina.enabled = v; });
-gui.add(params, 'quality', ['low', 'medium', 'high', 'ultra']).onChange((v: QualityTier) => { lumina.quality = v; });
+gui.add(params, 'quality', ['potato', 'low', 'medium', 'high', 'ultra']).onChange((v: QualityTier) => { lumina.quality = v; });
 gui.add(params, 'view', ['none', 'lights', 'lightShadows', 'ao', 'gi', 'reflections', 'reflectionRaw', 'shadows', 'df', 'radiance']).name('debug view').onChange((v: DebugView) => { lumina.debugView = v; });
 gui.add(params, 'exposure', 0.2, 4, 0.01);
 gui.add(params, 'animate');
@@ -395,6 +429,18 @@ fL.add(L, 'bounce').name('bounce (volume)');
 fL.add(L.emissive, 'enabled').name('emissive speculars');
 fL.add(L.emissive, 'specular', 0, 3, 0.01).name('emissive spec');
 fL.add(L, 'forward').name('forward (glass, probe)');
+const fO = gui.addFolder('Dynamic occluders');
+fO.add(lumina.occluders, 'enabled').name('occluders (walkers)');
+fO.add(lumina.occluders.ao, 'enabled').name('contact AO');
+fO.add(lumina.occluders.ao, 'distance', 0.2, 3, 0.01).name('AO reach (m)');
+fO.add(lumina.occluders.shadows, 'sun').name('moon shadows');
+fO.add(lumina.occluders.shadows, 'lights').name('light shadows');
+fO.add(lumina.occluders.shadows, 'lightLength', 0.5, 8, 0.1).name('light shadow reach');
+fO.add(lumina.occluders.shadows, 'softness', 0.2, 4, 0.01);
+const fT = gui.addFolder('Temporal');
+fT.add(lumina.temporal, 'rejection').name('variance rejection');
+fT.add(lumina.temporal, 'requestVelocity').name('request motion vectors');
+fT.add(lumina.temporal, 'useVelocity').name('use motion vectors');
 const fR = gui.addFolder('Reflections / GI');
 fR.add(lumina.reflections, 'enabled').name('reflections');
 fR.add(lumina.reflections, 'environment').name('probe fallback');
@@ -432,6 +478,7 @@ demo.start((dt) => {
     m.g.position.z = z;
     m.model.roll(Math.abs(m.speed) * dt);
   }
+  updateWalkers(simT);
   // pedestrian lights: 6 s cycle, emissive + Lumina light in sync
   const red = (simT % 12) < 7;
   for (const p of ped) {
@@ -451,6 +498,7 @@ demo.start((dt) => {
     demo.stat('gpu.lumina', Number(total.toFixed(3)));
     demo.stat('lights', `${s.lights.packed} (${s.lights.adopted} adopted, ${s.lights.emitters} emissive)`);
     demo.stat('volume', s.volumeReady ? `${s.cascadesValid} cascades` : 'building…');
+    demo.stat('occluders', s.occluders);
   }
 });
 void lamps;

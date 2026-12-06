@@ -392,6 +392,10 @@ export class LuminaVolume {
     let valid = 0;
     for (let c = 0; c < MAX_CASCADES; c++) {
       const cas = this.cascades[c];
+      // always point the samplers at live textures: after a tier switch they would otherwise keep
+      // the disposed cascades of the previous volume, which three silently re-creates (leak)
+      this.uniforms[`uDF${c}`].value = cas ? cas.df : null;
+      this.uniforms[`uRad${c}`].value = cas ? cas.rad : null;
       if (!cas || !cas.validBox || cas.radianceFrames < this.sweepFrames()) {
         mins[c].set(1e9, 1e9, 1e9, cas ? cas.voxel : 1);
         maxs[c].set(-1e9, -1e9, -1e9, cas ? 1 / (cas.N * cas.voxel) : 1);

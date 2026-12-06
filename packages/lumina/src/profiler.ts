@@ -17,6 +17,7 @@ export class GpuProfiler {
   private readonly pending: Pending[] = [];
   private active: Pending | null = null;
   private frame = 0;
+  private readonly lastSeen: Record<string, number> = {};
 
   constructor(gl: WebGL2RenderingContext) {
     this.gl = gl;
@@ -65,8 +66,16 @@ export class GpuProfiler {
       const k = key.slice(key.indexOf('|') + 1);
       const prev = this.results[k];
       this.results[k] = prev === undefined ? ms : prev * 0.9 + ms * 0.1;
+      this.lastSeen[k] = this.frame;
     }
+    // passes that stopped running (feature or tier switched off) drop out of the results
+    for (const k in this.results) if (this.frame - (this.lastSeen[k] ?? this.frame) > 60) delete this.results[k];
     this.frame++;
+  }
+
+  /** Forget all smoothed values (e.g. after a quality-tier switch). */
+  reset(): void {
+    for (const k in this.results) delete this.results[k];
   }
 
   dispose(): void {

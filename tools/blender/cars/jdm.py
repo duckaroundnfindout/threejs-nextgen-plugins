@@ -322,7 +322,7 @@ def build_rear(F, coll):
 
 
 # ---------------------------------------------------------------------------------- extras
-MIRROR = dict(c=(0.40, 0.905, 1.0), r=(0.065, 0.100, 0.052), e=3.0, mount=(0.52, 0.93), mount_y=0.76, back=0.345,
+MIRROR = dict(c=(0.49, 0.945, 0.985), r=(0.060, 0.095, 0.048), e=3.0, mount=(0.56, 0.925), mount_y=0.80, back=0.44,
               arm=0.016)
 WING_SEC = [(-1.965, 1.118), (-2.02, 1.132), (-2.12, 1.136), (-2.215, 1.128), (-2.238, 1.116), (-2.22, 1.108),
             (-2.10, 1.110), (-2.00, 1.108)]
@@ -379,6 +379,10 @@ MAT_TUNE = {
     'CarCaliper': dict(base=(0.85, 0.62, 0.05)),
 }
 BUILDERS = (build_glazing, build_front, build_rear, build_extras)
+# 2+2 cabin: low buckets, a small rear bench under the fastback glass
+CABIN = dict(x0=0.62, x1=-1.52, floor=0.26, seats=[(-0.42, 0.37, 0.43, 'bucket'), (-0.42, -0.37, 0.43, 'bucket'),
+                                                   (-1.20, 0.0, 0.40, 'bench')],
+             dash=(0.20, 0.87), drive=1, head=(-0.04, -0.84, 0.52), shelf=(-1.36, 0.95), dash_hw=0.74)
 
 
 def wheel_spec():

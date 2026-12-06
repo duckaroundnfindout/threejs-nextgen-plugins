@@ -3,21 +3,24 @@
 Everything lives in the collection `CarStudio` / `CarNight` so it never pollutes the exported cars.
 """
 import bpy, math
+from .bl import P, scene as _scene
 from mathutils import Vector
 
 SCRATCH = '/tmp/claude-1000/s/651273602312/scratchpad/cars'
 
 
 def _coll(name):
+    name = P(name)
     c = bpy.data.collections.get(name)
     if c is None:
         c = bpy.data.collections.new(name)
-        bpy.context.scene.collection.children.link(c)
+    if c.name not in _scene().collection.children:
+        _scene().collection.children.link(c)
     return c
 
 
 def _clear_coll(name):
-    c = bpy.data.collections.get(name)
+    c = bpy.data.collections.get(P(name))
     if c:
         for o in list(c.objects):
             bpy.data.objects.remove(o, do_unlink=True)
@@ -25,6 +28,7 @@ def _clear_coll(name):
 
 
 def _emit_mat(name, color, strength):
+    name = P(name)
     m = bpy.data.materials.get(name) or bpy.data.materials.new(name)
     m.use_nodes = True
     nt = m.node_tree
@@ -38,6 +42,7 @@ def _emit_mat(name, color, strength):
 
 
 def _ground_mat(name, base, rough, wet=False):
+    name = P(name)
     m = bpy.data.materials.get(name) or bpy.data.materials.new(name)
     m.use_nodes = True
     nt = m.node_tree
@@ -72,6 +77,7 @@ def _ground_mat(name, base, rough, wet=False):
 
 
 def _plane(coll, name, size, loc, rot, mat):
+    name = P(name)
     me = bpy.data.meshes.new(name)
     sx, sy = size
     me.from_pydata([(-sx / 2, -sy / 2, 0), (sx / 2, -sy / 2, 0), (sx / 2, sy / 2, 0), (-sx / 2, sy / 2, 0)], [], [(0, 1, 2, 3)])
@@ -84,6 +90,7 @@ def _plane(coll, name, size, loc, rot, mat):
 
 
 def _area(coll, name, size, loc, target, color=(1, 1, 1), power=500, shape='RECTANGLE'):
+    name = P(name)
     ld = bpy.data.lights.get(name) or bpy.data.lights.new(name, 'AREA')
     ld.shape = shape
     ld.size = size[0]
@@ -99,6 +106,7 @@ def _area(coll, name, size, loc, target, color=(1, 1, 1), power=500, shape='RECT
 
 
 def _world(name, top, horizon, bottom, strength=1.0):
+    name = P(name)
     w = bpy.data.worlds.get(name) or bpy.data.worlds.new(name)
     w.use_nodes = True
     nt = w.node_tree
@@ -129,7 +137,7 @@ def _world(name, top, horizon, bottom, strength=1.0):
 
 
 def setup_render(samples=48, res=(1600, 900)):
-    s = bpy.context.scene
+    s = _scene()
     s.render.engine = 'BLENDER_EEVEE'
     s.render.resolution_x, s.render.resolution_y = res
     s.render.resolution_percentage = 100
@@ -170,13 +178,13 @@ def build_studio():
         _plane(c, f'strip_side_{sgn}', (7.0, 0.35), (0, 5.0 * sgn, 1.9), (math.pi / 2 * sgn, 0, 0), strip)
         _plane(c, f'strip_side_lo_{sgn}', (7.0, 0.25), (0, 5.0 * sgn, 0.7), (math.pi / 2 * sgn, 0, 0), strip)
     for o in c.objects:
-        if o.name.startswith('strip_'):
+        if o.name.startswith('car_strip_'):
             o.visible_camera = False
     _area(c, 'key_top', (6, 2.5), (0, 0, 5), (0, 0, 0), power=900)
     _area(c, 'key_front', (3, 2), (6, 3, 3), (0, 0, 0.6), power=700)
     _area(c, 'key_rear', (3, 2), (-6, -3, 3), (0, 0, 0.6), power=500)
     _area(c, 'fill_left', (4, 1.5), (0, 6, 1.5), (0, 0, 0.6), power=300)
-    s = bpy.context.scene
+    s = _scene()
     s.world = _world('studio_world', (0.20, 0.21, 0.23), (0.07, 0.07, 0.08), (0.01, 0.01, 0.012), 1.0)
     setup_render()
 
@@ -198,12 +206,13 @@ def build_night():
     _area(c, 'rim_cyan', (3, 1.0), (4.0, -4.5, 1.8), (0, 0, 0.7), color=(0.2, 0.6, 1.0), power=900)
     _area(c, 'top_soft', (6, 2), (0, 0, 5.5), (0, 0, 0), color=(0.75, 0.8, 1.0), power=220)
     _area(c, 'street_orange', (1.0, 1.0), (2.0, 7.5, 6.0), (0, 0, 0), color=(1.0, 0.55, 0.2), power=1600)
-    s = bpy.context.scene
+    s = _scene()
     s.world = _world('night_world', (0.012, 0.014, 0.03), (0.02, 0.016, 0.03), (0.002, 0.002, 0.003), 1.0)
     setup_render(samples=64)
 
 
 def hide_set(name, hidden):
+    name = P(name)
     c = bpy.data.collections.get(name)
     if c is None:
         return
@@ -212,6 +221,7 @@ def hide_set(name, hidden):
 
 
 def camera(name='CarCam'):
+    name = P(name)
     cam = bpy.data.objects.get(name)
     if cam is None:
         cd = bpy.data.cameras.new(name)
@@ -253,14 +263,16 @@ def look(cam, eye, target, lens):
 
 
 def render(path, eye, target, lens=50, res=None):
-    s = bpy.context.scene
+    s = _scene()
     cam = camera()
     look(cam, eye, target, lens)
     s.camera = cam
     if res:
         s.render.resolution_x, s.render.resolution_y = res
     s.render.filepath = path
-    bpy.ops.render.render(write_still=True)
+    from .bl import ctx
+    with ctx():
+        bpy.ops.render.render(write_still=True)
     return path
 
 
@@ -277,10 +289,11 @@ def render_views(prefix, views, scale=1.0, offset=(0, 0, 0), extra=None, res=Non
     return out
 
 
-def isolate(collection_names):
-    """Show only the listed car collections (+ studio / night)."""
-    keep = set(collection_names) | {'CarStudio', 'CarNight', 'CarStudio_cam'}
-    for c in bpy.context.scene.collection.children:
+def isolate(collection_names, lod=0):
+    """Show only the listed car collections (+ studio / night), at one level of detail."""
+    collection_names = [P(n) for n in collection_names]
+    keep = set(collection_names) | {P('CarStudio'), P('CarNight'), P('CarStudio_cam')}
+    for c in _scene().collection.children:
         if c.name in keep:
             continue
         c.hide_render = True
@@ -289,13 +302,17 @@ def isolate(collection_names):
         if c:
             c.hide_render = False
             c.hide_viewport = False
+            for o in c.all_objects:
+                if o is not None and o.type == 'MESH':
+                    lod1 = o.name.endswith('_lod1') or o.name.split('.')[0].endswith('_lod1')
+                    o.hide_render = lod1 != (lod == 1)
 
 
 def zebra(car_collections, stripes=28.0):
     """Surface check: mirror paint under a striped world (reflection lines expose ripples)."""
     import bpy
     from . import materials as M
-    w = bpy.data.worlds.get('ZebraWorld') or bpy.data.worlds.new('ZebraWorld')
+    w = bpy.data.worlds.get('car_ZebraWorld') or bpy.data.worlds.new('car_ZebraWorld')
     w.use_nodes = True
     nt = w.node_tree
     nt.nodes.clear()
@@ -314,10 +331,10 @@ def zebra(car_collections, stripes=28.0):
     nt.links.new(wv.outputs['Fac'], ramp.inputs['Fac'])
     nt.links.new(ramp.outputs['Color'], em.inputs['Color'])
     nt.links.new(em.outputs[0], out.inputs['Surface'])
-    bpy.context.scene.world = w
+    _scene().world = w
     M.tune('CarPaint', base=(0.9, 0.9, 0.9), metallic=1.0, rough=0.02, coat=0.0)
     isolate(car_collections)
     for c in ('CarStudio', 'CarNight'):
-        cc = bpy.data.collections.get(c)
+        cc = bpy.data.collections.get(P(c))
         if cc:
             cc.hide_render = True
