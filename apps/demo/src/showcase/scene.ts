@@ -11,6 +11,9 @@ import type { Material, Scene } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 
+/** Car models looked for in public/showcase (car_<name>.glb). */
+export const CAR_NAMES = ['hatch', 'ev', 'apex', 'vandal', 'pocket'];
+
 export interface CarInstance {
   root: Group;
   model: string;
@@ -236,20 +239,27 @@ export async function buildWorld(scene: Scene, onProgress?: (msg: string) => voi
   onProgress?.('loading cars');
   const draco = new DRACOLoader().setDecoderPath('./draco/');
   const loader = new GLTFLoader().setDRACOLoader(draco);
-  const names = ['apex', 'vandal', 'pocket'] as const;
-  const models = Object.fromEntries(await Promise.all(names.map(async (n) => [n, (await loader.loadAsync(`./showcase/car_${n}.glb`)).scene] as const)));
+  // Any of these that exist are used; the first is the hero car.
+  const loaded = await Promise.all(CAR_NAMES.map(async (n) => {
+    try { return [n, (await loader.loadAsync(`./showcase/car_${n}.glb`)).scene] as const; } catch { return null; }
+  }));
+  const available = loaded.filter((e): e is NonNullable<typeof e> => e !== null);
+  const models = Object.fromEntries(available);
+  const names = available.map((e) => e[0]);
   draco.dispose();
 
-  // [model, x, z, yaw (0 = facing +X), paint]
-  const layout: Array<[typeof names[number], number, number, number, number]> = [
-    ['apex', 0, 11.2, Math.PI * 0.5 + 0.35, 0],      // hero, centre stage between the light bars
-    ['vandal', -6.4, 6.0, Math.PI / 2, 1], ['pocket', -9.6, 6.1, Math.PI / 2 + 0.04, 4], ['apex', -12.8, 5.9, Math.PI / 2, 3],
-    ['pocket', 6.4, 6.0, Math.PI / 2, 5], ['vandal', 9.6, 6.1, Math.PI / 2 - 0.05, 2], ['apex', 12.8, 6.0, Math.PI / 2, 7],
-    ['vandal', -8.0, 17.0, -Math.PI / 2, 9], ['apex', -11.2, 17.1, -Math.PI / 2, 8], ['pocket', 8.0, 17.0, -Math.PI / 2 + 0.06, 6],
-    ['vandal', 11.2, 16.9, -Math.PI / 2, 3], ['apex', -3.2, -5.6, 0.0, 2], ['pocket', 3.3, -10.3, Math.PI, 0],
+  // [x, z, yaw (0 = facing +X), paint]; models are dealt round-robin, hero first.
+  const layout: Array<[number, number, number, number]> = [
+    [0, 11.2, Math.PI * 0.5 + 0.35, 0],      // hero, centre stage between the light bars
+    [-6.4, 6.0, Math.PI / 2, 1], [-9.6, 6.1, Math.PI / 2 + 0.04, 4], [-12.8, 5.9, Math.PI / 2, 3],
+    [6.4, 6.0, Math.PI / 2, 5], [9.6, 6.1, Math.PI / 2 - 0.05, 2], [12.8, 6.0, Math.PI / 2, 7],
+    [-8.0, 17.0, -Math.PI / 2, 9], [-11.2, 17.1, -Math.PI / 2, 8], [8.0, 17.0, -Math.PI / 2 + 0.06, 6],
+    [11.2, 16.9, -Math.PI / 2, 3], [-3.2, -5.6, 0.0, 2], [3.3, -10.3, Math.PI, 0],
   ];
   const cars: CarInstance[] = [];
-  for (const [model, x, z, yaw, pi] of layout) {
+  for (let li = 0; li < layout.length && names.length; li++) {
+    const [x, z, yaw, pi] = layout[li];
+    const model = names[li % names.length];
     const root = models[model].clone(true) as Group;
     const P = PAINTS[pi % PAINTS.length];
     let paint!: MeshPhysicalMaterial;
@@ -267,7 +277,7 @@ export async function buildWorld(scene: Scene, onProgress?: (msg: string) => voi
           paint.clearcoat = 1; paint.clearcoatRoughness = 0.04; mat = paint;
         } else if (src.name === 'CarUnderglow') {
           const g = src.clone(); g.emissive = new Color(P.glow); g.emissiveIntensity = 14; g.userData.atmosNoWet = true; neon.push(g); mat = g;
-        } else if (src.name === 'CarHeadlight' || src.name === 'CarTaillight') {
+        } else if (src.name === 'CarHeadlight' || src.name === 'CarTaillight' || src.name === 'CarDRL' || src.name === 'CarIndicator') {
           const g = src.clone(); g.userData.atmosNoWet = true; mat = g;
         } else mat = src;
         mats.set(src, mat);
