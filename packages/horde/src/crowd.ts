@@ -172,6 +172,9 @@ export class HordeCrowd {
     this.planesPtr = e.alloc(24 * 4);
     this.object3d.name = 'HordeCrowd';
     this.object3d.userData.hordeCrowd = this;
+    // GPU-skinned instances: Lumina would otherwise voxelise the rest pose at the origin of each
+    // instance buffer and light the crowd with blocky, stale occlusion.
+    this.object3d.userData.luminaIgnore = true;
 
     const params = {} as Record<keyof typeof P, number>;
     for (const k of Object.keys(P) as (keyof typeof P)[]) {

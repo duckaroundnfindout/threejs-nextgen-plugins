@@ -44,6 +44,7 @@ import type { Material, Object3D } from 'three';
 import { NextGenPipeline } from '@threejs-nextgen/core';
 import { Lumina, type DebugView, type QualityTier } from '@threejs-nextgen/lumina';
 import { createDemo } from '../shared/demo';
+import { loadCars, type Car } from '../shared/cars';
 
 const q = new URLSearchParams(location.search);
 const qb = (k: string, d: boolean) => (q.has(k) ? q.get(k) !== '0' && q.get(k) !== 'false' : d);
@@ -251,39 +252,19 @@ for (const s of [-1, 1]) {
   }
 }
 
-// cars: curved bodies (capsule / ellipsoid) with clear-coated paint, glass cabin, wheels
+// cars: the shared demo models, nose towards +Z
+const carLib = await loadCars();
 const paints = ['#8a0d14', '#0d2a8c', '#d8dade', '#0b0b0d', '#c25a00', '#127a3a', '#5a5f66'];
-const glass = new MeshPhysicalMaterial({ color: 0x0b0d10, roughness: 0.05, metalness: 0, transparent: true, opacity: 0.72, clearcoat: 1 });
-const tyre = std('#111', 0.7);
-const rim = std('#9a9ca0', 0.3, 1);
-const tailMat = emissive('#ff1010', 6);
-const headMat = emissive('#fff4e0', 12);
-const bodyGeo = new CapsuleGeometry(0.5, 3.1, 8, 32).rotateX(Math.PI / 2).scale(1.75, 0.68, 1);
-const cabinGeo = new SphereGeometry(1, 40, 20, 0, Math.PI * 2, 0, Math.PI / 2).scale(0.78, 0.5, 1.25);
-const wheelGeo = new CylinderGeometry(0.33, 0.33, 0.24, 24).rotateZ(Math.PI / 2);
-function car(color: string, lit: boolean): Group {
-  const g = new Group();
-  const body = mesh(bodyGeo, new MeshPhysicalMaterial({ color, metalness: 0.55, roughness: 0.32, clearcoat: 1, clearcoatRoughness: 0.03 }));
-  body.position.y = 0.62;
-  body.name = 'body';
-  g.add(body);
-  add(mesh(cabinGeo, glass), 0, 0.88, -0.25, g).userData.luminaIgnore = true;
-  for (const [x, z] of [[-0.78, 1.3], [0.78, 1.3], [-0.78, -1.35], [0.78, -1.35]]) {
-    add(mesh(wheelGeo, tyre), x, 0.33, z, g);
-    add(mesh(new CylinderGeometry(0.2, 0.2, 0.25, 16).rotateZ(Math.PI / 2), rim), x, 0.33, z, g);
-  }
-  for (const x of [-0.55, 0.55]) {
-    // lit cars declare real lights for these lenses (see movers), so the lenses are not emitter lights
-    add(mesh(new BoxGeometry(0.34, 0.08, 0.04), lit ? tailMat : std('#400', 0.3)), x, 0.78, -2.09, g).userData.luminaLight = !lit;
-    add(mesh(new BoxGeometry(0.34, 0.08, 0.04), lit ? headMat : std('#999', 0.2)), x, 0.72, 2.09, g).userData.luminaLight = !lit;
-  }
-  return g;
+let carCount = 0;
+function car(color: string, lit: boolean): Car {
+  const c = carLib.make(carCount++, { paint: { color: new Color(color).getHex(), metalness: 0.55, roughness: 0.3 }, lights: lit, forward: 'z' });
+  return c;
 }
 const parked: Group[] = [];
 for (const s of [-1, 1]) {
   for (let i = 0; i < 9; i++) {
     if (r() < 0.25) continue;
-    const c = car(paints[Math.floor(r() * paints.length)], false);
+    const c = car(paints[Math.floor(r() * paints.length)], false).root;
     c.position.set(s * (ROAD_W / 2 - 1.3), 0, -60 + i * 14 + r() * 3);
     c.rotation.y = s > 0 ? Math.PI : 0;
     scene.add(c);
@@ -341,22 +322,19 @@ for (const p of ped) {
 }
 
 // moving cars with headlights / tail lights parented to them
-const movers: Array<{ g: Group; lane: number; speed: number; z0: number }> = [];
+const movers: Array<{ g: Group; model: Car; lane: number; speed: number; z0: number }> = [];
 for (const [lane, speed, z0, col] of [[-3.4, 9, -40, '#c0c4cc'], [3.4, -7, 30, '#9a1a10']] as const) {
-  const g = car(col, true);
+  const model = car(col, true);
+  const g = model.root;
   g.position.set(lane, 0, z0);
   g.rotation.y = speed > 0 ? 0 : Math.PI;
   scene.add(g);
-  // only the body is a (box) proxy in the distance field; the rest is left out of the volume
-  for (const c of g.children) c.userData.luminaIgnore = true;
-  const body = g.getObjectByName('body') as Mesh;
-  body.userData.luminaIgnore = false;
-  body.userData.luminaDynamic = true;
+  model.markMoving();
   for (const x of [-0.6, 0.6]) {
     L.add({ type: 'spot', parent: g, position: [x, 0.72, 2.15], direction: [x * 0.08, -0.1, 1], angle: 0.42, penumbra: 0.45, intensity: 2600, radius: 0.07, range: 45, color: '#fff2dc' });
     L.add({ type: 'sphere', parent: g, position: [x * 0.92, 0.78, -2.16], intensity: 3, radius: 0.08, range: 6, color: '#ff1a10' });
   }
-  movers.push({ g, lane, speed, z0 });
+  movers.push({ g, model, lane, speed, z0 });
 }
 lumina.setScene(scene);
 
@@ -452,6 +430,7 @@ demo.start((dt) => {
     const span = LEN - 30;
     const z = ((((m.z0 + m.speed * simT) + span / 2) % span) + span) % span - span / 2;
     m.g.position.z = z;
+    m.model.roll(Math.abs(m.speed) * dt);
   }
   // pedestrian lights: 6 s cycle, emissive + Lumina light in sync
   const red = (simT % 12) < 7;

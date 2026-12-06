@@ -3,6 +3,7 @@ import { NextGenPipeline } from '@threejs-nextgen/core';
 import { Atmos, PRESETS, type AtmosPresetName, type AtmosQuality } from '@threejs-nextgen/atmos';
 import { createDemo } from '../shared/demo';
 import { buildScene } from './scene';
+import { loadCars } from '../shared/cars';
 
 const q = new URLSearchParams(location.search);
 const num = (k: string, d: number) => (q.has(k) ? Number(q.get(k)) : d);
@@ -13,7 +14,8 @@ renderer.shadowMap.enabled = q.get('shadows') !== '0';
 renderer.shadowMap.type = PCFShadowMap;
 
 const pipeline = new NextGenPipeline(renderer, { toneMapping: (q.get('tone') as 'agx' | 'aces' | 'neutral') ?? 'agx' });
-const set = buildScene(scene);
+demo.loading('Loading cars…');
+const set = buildScene(scene, await loadCars());
 
 const atmos = await Atmos.create(pipeline, scene, {
   quality: (q.get('quality') as AtmosQuality) ?? 'high',

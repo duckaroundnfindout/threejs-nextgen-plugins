@@ -2,6 +2,7 @@
  * Patina demo: a street corner built only from boxes, every surface procedural (no textures, no UVs).
  * URL: ?kind=brick&wear=0.6&decals=0&tiling=0&night=1&cam=near&bench=1
  */
+import { loadCars } from '../shared/cars';
 import {
   BoxGeometry,
   CylinderGeometry,
@@ -76,24 +77,12 @@ const pickMat = (k: SurfaceKind) => {
 const pedestal = add(new BoxGeometry(2, 2, 2), pickMat(pickKind), -3, 1.15, -6.2);
 const ball = add(new SphereGeometry(0.7, 64, 32), pickMat(pickKind), -0.6, 0.85, -6.2);
 
-// a "car" made of named materials, upgraded by name like a GLB would be
-const car = new Group();
-const named = (name: string) => new MeshStandardMaterial({ name, color: 0x888888 });
-add(new BoxGeometry(4.2, 0.7, 1.8), named('CarPaint'), 0, 0.75, 0, car);
-add(new BoxGeometry(2.3, 0.6, 1.6), named('CarGlass'), -0.2, 1.4, 0, car);
-add(new BoxGeometry(4.3, 0.12, 1.86), named('CarTrim'), 0, 0.45, 0, car);
-add(new BoxGeometry(0.06, 0.12, 1.2), named('CarChrome'), 2.12, 0.8, 0, car);
-for (const [x, z] of [[1.35, 0.85], [-1.35, 0.85], [1.35, -0.85], [-1.35, -0.85]]) {
-  const t = add(new CylinderGeometry(0.36, 0.36, 0.24, 40), named('CarRubber'), x, 0.36, z, car);
-  t.rotation.x = Math.PI / 2;
-  const r = add(new CylinderGeometry(0.22, 0.22, 0.25, 32), named('CarRim'), x, 0.36, z, car);
-  r.rotation.x = Math.PI / 2;
-}
+// a car whose GLB materials are upgraded by name
+const car = (await loadCars(['jdm'])).make('jdm', { lights: false }).root;
 car.position.set(3, 0, -1.4);
 scene.add(car);
 patina.upgrade(car, {
   CarPaint: { kind: 'carPaint', color: '#8a1420' },
-  CarGlass: 'glass',
   CarRubber: 'rubber',
   CarRim: 'brushed',
   CarChrome: 'chrome',

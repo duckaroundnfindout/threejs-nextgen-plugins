@@ -5,6 +5,7 @@
  * car driving along the road, a desk fan) so object motion vectors and ghosting can be judged.
  * All procedural.
  */
+import type { CarLibrary } from '../shared/cars';
 import {
   BackSide,
   BoxGeometry,
@@ -68,7 +69,7 @@ function canvasTexture(size: number, draw: (g: CanvasRenderingContext2D, s: numb
   return t;
 }
 
-export function buildLensWorld(scene: Scene, night: boolean, externalSky = false, renderer?: WebGLRenderer): LensWorld {
+export function buildLensWorld(scene: Scene, night: boolean, externalSky = false, renderer: WebGLRenderer | undefined, cars: CarLibrary): LensWorld {
   const rand = rng(7);
   const movers: Object3D[] = [];
 
@@ -343,24 +344,9 @@ export function buildLensWorld(scene: Scene, night: boolean, externalSky = false
   scene.add(balls);
 
   // ---------------- car (moving rigid object) ----------------
-  const car = new Group();
-  const paint = new MeshPhysicalMaterial({ color: 0x0f9db0, roughness: 0.25, metalness: 0.6, clearcoat: 1, clearcoatRoughness: 0.05 });
-  const body = new Mesh(new BoxGeometry(1.8, 0.6, 4.2), paint);
-  body.position.y = 0.6;
-  const cabin = new Mesh(new BoxGeometry(1.6, 0.5, 2.0), new MeshPhysicalMaterial({ color: 0x111a20, roughness: 0.05, metalness: 0.2, clearcoat: 1 }));
-  cabin.position.set(0, 1.12, -0.2);
-  car.add(body, cabin);
-  const wheelGeo = new CylinderGeometry(0.34, 0.34, 0.25, 20);
-  wheelGeo.rotateZ(Math.PI / 2);
-  for (const [wx, wz] of [[-0.9, 1.3], [0.9, 1.3], [-0.9, -1.3], [0.9, -1.3]]) {
-    const w = new Mesh(wheelGeo, new MeshStandardMaterial({ color: 0x151515, roughness: 0.6 }));
-    w.position.set(wx, 0.34, wz);
-    car.add(w);
-  }
-  const tail = new Mesh(new BoxGeometry(1.5, 0.08, 0.04), new MeshBasicMaterial({ color: new Color(6, 0.2, 0.1) }));
-  tail.position.set(0, 0.75, 2.11);
-  car.add(tail);
-  car.traverse((o) => { o.castShadow = true; });
+  const carModel = cars.make('hatch', { paint: { color: 0x0f9db0, metalness: 0.6, roughness: 0.25 }, forward: 'z' });
+  const car = carModel.root;
+  carModel.markMoving();
   scene.add(car);
   movers.push(car);
 
@@ -426,7 +412,8 @@ export function buildLensWorld(scene: Scene, night: boolean, externalSky = false
       carT += dt;
       const z = 10 - ((carT * 7) % 80);
       car.position.set(1.8, 0, z);
-      car.rotation.y = Math.PI;
+      carModel.roll(dt * 7);
+      car.rotation.y = Math.PI; // nose towards -Z, the direction of travel
       gold.rotation.y = t * 0.4;
       void MathUtils;
     },

@@ -3,6 +3,7 @@
  * proof), neon signs, street lamps, a couple of car-like shapes, metal + rough props and distant
  * hills for aerial perspective. All textures are generated on a canvas (no external assets).
  */
+import type { CarLibrary } from '../shared/cars';
 import {
   BoxGeometry,
   CanvasTexture,
@@ -130,7 +131,7 @@ export interface DemoSet {
   setNight(n: number): void;
 }
 
-export function buildScene(scene: Scene): DemoSet {
+export function buildScene(scene: Scene, cars: CarLibrary): DemoSet {
   const group = new Group();
   scene.add(group);
   const r = rng(42);
@@ -260,37 +261,14 @@ export function buildScene(scene: Scene): DemoSet {
     lamps.push(s as unknown as PointLight);
   }
 
-  // cars: rounded body + cabin, clearcoated paint
+  // cars: the shared demo models (nose towards +X at ry = 0)
+  let carIndex = 0;
   const addCar = (x: number, z: number, ry: number, color: number) => {
-    const car = new Group();
-    const paintM = new MeshPhysicalMaterial({ color, roughness: 0.38, metalness: 0.6, clearcoat: 1, clearcoatRoughness: 0.08 });
-    const body = new Mesh(new CapsuleGeometry(0.75, 3.0, 6, 16), paintM);
-    body.rotation.z = Math.PI / 2;
-    body.scale.set(0.62, 1, 1.15);
-    body.position.y = 0.62;
-    const cabin = new Mesh(new CapsuleGeometry(0.62, 1.3, 6, 16), new MeshPhysicalMaterial({ color: 0x0b0d10, roughness: 0.05, metalness: 0.2, clearcoat: 1 }));
-    cabin.rotation.z = Math.PI / 2;
-    cabin.scale.set(0.75, 1, 1.05);
-    cabin.position.set(-0.15, 1.08, 0);
-    const tyre = new MeshStandardMaterial({ color: 0x111111, roughness: 0.9 });
-    for (const [wx, wz] of [[-1.35, 0.78], [1.35, 0.78], [-1.35, -0.78], [1.35, -0.78]]) {
-      const w = new Mesh(new CylinderGeometry(0.36, 0.36, 0.28, 18), tyre);
-      w.rotation.x = Math.PI / 2;
-      w.position.set(wx, 0.36, wz);
-      car.add(w);
-    }
-    const tail = new MeshStandardMaterial({ color: 0x000000, emissive: new Color(1, 0.02, 0.02), emissiveIntensity: 4 });
-    neon.push(tail);
-    for (const tz of [0.55, -0.55]) {
-      const tl = new Mesh(new BoxGeometry(0.05, 0.1, 0.35), tail);
-      tl.position.set(-2.2, 0.75, tz);
-      car.add(tl);
-    }
-    car.add(body, cabin);
-    car.traverse((o) => { if ((o as Mesh).isMesh) { o.castShadow = true; o.receiveShadow = true; } });
-    car.position.set(x, 0, z);
-    car.rotation.y = ry;
-    group.add(car);
+    const car = cars.make(carIndex++, { paint: { color, metalness: 0.6, roughness: 0.3 } });
+    neon.push(...car.emissive);
+    car.root.position.set(x, 0, z);
+    car.root.rotation.y = ry;
+    group.add(car.root);
   };
   addCar(5.5, -6.5, Math.PI / 2, 0xb01818);
   addCar(11.5, -6.8, Math.PI / 2 + 0.05, 0x1d3f8f);

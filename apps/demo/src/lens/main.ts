@@ -21,6 +21,7 @@ import { GpuTimer, Lens, createLookLut } from '@threejs-nextgen/lens';
 import type { LensQuality, LutLook } from '@threejs-nextgen/lens';
 import { createDemo } from '../shared/demo';
 import { buildLensWorld } from './scene';
+import { loadCars } from '../shared/cars';
 
 const q = new URLSearchParams(location.search);
 const qb = (k: string, d: boolean) => (q.has(k) ? q.get(k) !== '0' && q.get(k) !== 'false' : d);
@@ -48,7 +49,7 @@ const { renderer, scene, camera, controls, gui } = demo;
 if (q.get('ui') === '0') document.body.classList.add('ng-noui');
 renderer.shadowMap.enabled = true;
 
-const world = buildLensWorld(scene, night, full, renderer);
+const world = buildLensWorld(scene, night, full, renderer, await loadCars(['hatch']));
 const CAMS: Array<[number[], number[]]> = [
   [[-2.4, 1.7, 15.5], [1.5, 2.6, -4]],     // road, power lines, fence, foliage, speculars
   [[-3.2, 1.3, 9], [-10, 1.8, -5]],        // chain-link + picket fence + trees

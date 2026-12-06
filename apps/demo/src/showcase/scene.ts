@@ -8,13 +8,12 @@ import {
   Object3D, PlaneGeometry, PointLight, RepeatWrapping, SRGBColorSpace, SpotLight, Vector3,
 } from 'three';
 import type { Material, Scene } from 'three';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+import { CAR_NAMES, loadCars } from '../shared/cars';
 import { buildSkyline } from './backdrop';
 import { buildDetails, corrugationTexture } from './details';
 
 /** Car models looked for in public/showcase (car_<name>.glb). */
-export const CAR_NAMES = ['hatch', 'ev', 'jdm'];
+export { CAR_NAMES };
 
 export interface CarInstance {
   root: Group;
@@ -120,19 +119,6 @@ function emissive(color: number, intensity: number): MeshStandardMaterial {
   return m;
 }
 
-const PAINTS: Array<{ color: number; metalness: number; roughness: number; glow: number }> = [
-  { color: 0xb3060b, metalness: 0.55, roughness: 0.26, glow: 0xff2030 },
-  { color: 0x0a2a8c, metalness: 0.75, roughness: 0.22, glow: 0x2080ff },
-  { color: 0xd8dade, metalness: 0.85, roughness: 0.20, glow: 0xffffff },
-  { color: 0x0b0b0d, metalness: 0.60, roughness: 0.16, glow: 0xa020ff },
-  { color: 0xff5a00, metalness: 0.35, roughness: 0.30, glow: 0xff8a10 },
-  { color: 0x12a04a, metalness: 0.65, roughness: 0.24, glow: 0x20ff80 },
-  { color: 0xe8c20c, metalness: 0.30, roughness: 0.30, glow: 0xffe040 },
-  { color: 0x6b0fb3, metalness: 0.80, roughness: 0.22, glow: 0xff30d0 },
-  { color: 0x0fb3b0, metalness: 0.70, roughness: 0.22, glow: 0x20ffff },
-  { color: 0x7a1020, metalness: 0.85, roughness: 0.18, glow: 0xff4060 },
-];
-
 export async function buildWorld(scene: Scene, onProgress?: (msg: string) => void): Promise<World> {
   const neon: MeshStandardMaterial[] = [];
   const practicalLights: Object3D[] = [];
@@ -223,16 +209,7 @@ export async function buildWorld(scene: Scene, onProgress?: (msg: string) => voi
 
   // ---- cars --------------------------------------------------------------------------------------
   onProgress?.('loading cars');
-  const draco = new DRACOLoader().setDecoderPath('./draco/');
-  const loader = new GLTFLoader().setDRACOLoader(draco);
-  // Any of these that exist are used; the first is the hero car.
-  const loaded = await Promise.all(CAR_NAMES.map(async (n) => {
-    try { return [n, (await loader.loadAsync(`./showcase/car_${n}.glb`)).scene] as const; } catch { return null; }
-  }));
-  const available = loaded.filter((e): e is NonNullable<typeof e> => e !== null);
-  const models = Object.fromEntries(available);
-  const names = available.map((e) => e[0]);
-  draco.dispose();
+  const lib = await loadCars(CAR_NAMES);
 
   // [x, z, yaw (0 = facing +X), paint]; models are dealt round-robin, hero first.
   const layout: Array<[number, number, number, number]> = [
@@ -243,37 +220,13 @@ export async function buildWorld(scene: Scene, onProgress?: (msg: string) => voi
     [11.2, 16.9, -Math.PI / 2, 3], [-3.2, -5.6, 0.0, 2], [3.3, -10.3, Math.PI, 0],
   ];
   const cars: CarInstance[] = [];
-  for (let li = 0; li < layout.length && names.length; li++) {
+  for (let li = 0; li < layout.length; li++) {
     const [x, z, yaw, pi] = layout[li];
-    const model = names[li % names.length];
-    const root = models[model].clone(true) as Group;
-    const P = PAINTS[pi % PAINTS.length];
-    let paint!: MeshPhysicalMaterial;
-    const mats = new Map<Material, Material>();
-    const bodyMeshes: Mesh[] = [];
-    root.traverse((o) => {
-      const m = o as Mesh;
-      if (!m.isMesh) return;
-      m.castShadow = m.receiveShadow = true;
-      const src = m.material as MeshPhysicalMaterial;
-      let mat = mats.get(src);
-      if (!mat) {
-        if (src.name === 'CarPaint') {
-          paint = src.clone(); paint.color.setHex(P.color); paint.metalness = P.metalness; paint.roughness = P.roughness;
-          paint.clearcoat = 1; paint.clearcoatRoughness = 0.04; mat = paint;
-        } else if (src.name === 'CarUnderglow') {
-          const g = src.clone(); g.emissive = new Color(P.glow); g.emissiveIntensity = 14; g.userData.atmosNoWet = true; neon.push(g); mat = g;
-        } else if (src.name === 'CarHeadlight' || src.name === 'CarTaillight' || src.name === 'CarDRL' || src.name === 'CarIndicator') {
-          const g = src.clone(); g.userData.atmosNoWet = true; mat = g;
-        } else mat = src;
-        mats.set(src, mat);
-      }
-      m.material = mat;
-      if (m.name.includes('body')) bodyMeshes.push(m);
-    });
-    root.position.set(x, 0, z); root.rotation.y = yaw;
-    scene.add(root);
-    cars.push({ root, model, bodyMeshes, position: new Vector3(x, 0, z), yaw, paint });
+    const car = lib.make(li, { paint: pi, underglow: true });
+    if (car.underglow) neon.push(car.underglow);
+    car.root.position.set(x, 0, z); car.root.rotation.y = yaw;
+    scene.add(car.root);
+    cars.push({ root: car.root, model: car.model, bodyMeshes: car.bodyMeshes, position: new Vector3(x, 0, z), yaw, paint: car.paint });
     obstacles.push([x, z, 2.5, 1.15, yaw]);
   }
   return { cars, neon, practicalLights, obstacles, canopy: C, ground };

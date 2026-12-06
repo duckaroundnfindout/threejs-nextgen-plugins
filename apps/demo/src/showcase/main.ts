@@ -22,6 +22,8 @@ const cams: Record<string, [number[], number[]]> = {
 };
 const cam = cams[q.get('cam') ?? 'hero'] ?? cams.hero;
 camera.position.fromArray(cam[0]); demo.controls.target.fromArray(cam[1]);
+if (q.get('pos')) camera.position.fromArray(q.get('pos')!.split(',').map(Number));
+if (q.get('tgt')) demo.controls.target.fromArray(q.get('tgt')!.split(',').map(Number));
 
 demo.loading('Loading cars and building the lot…');
 const world = await buildWorld(scene);
@@ -37,8 +39,8 @@ if (!flag('atmos')) for (const k of Object.keys(atmos.features) as (keyof typeof
 atmos.weather.rain = 0.3; atmos.rainSystem.opacity = 0.14; atmos.rainSystem.streak = 1 / 110;
 atmos.fog.density *= 0.45; atmos.exposureBias = -0.6;
 (window as any).atmos = atmos;
-const lens = flag('lens') ? Lens.install(pipeline, { quality: (q.get('upscale') as any) ?? 'quality' }) : null;
-if (lens) { lens.film.vignette = 0.25; (window as any).lens = lens; }
+const lens = flag('lens') ? Lens.install(pipeline, { quality: (q.get('upscale') as any) ?? 'ultraQuality' }) : null;
+if (lens) { lens.film.vignette = 0.25; lens.taa.sharpness = 0.6; (window as any).lens = lens; }
 (window as any).lumina = lumina; (window as any).pipeline = pipeline;
 if (q.get('view')) lumina.debugView = q.get('view') as any;
 
