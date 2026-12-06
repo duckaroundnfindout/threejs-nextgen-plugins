@@ -1,0 +1,13 @@
+{
+  "name": "@threejs-nextgen/lumina",
+  "version": "0.1.0",
+  "description": "Ultrafast hybrid screen-space + distance-field global illumination, soft shadows and AO for three.js",
+  "type": "module",
+  "license": "MIT",
+  "sideEffects": false,
+  "exports": { ".": "./src/index.ts" },
+  "files": ["src", "wasm"],
+  "dependencies": { "@threejs-nextgen/core": "workspace:*" },
+  "peerDependencies": { "three": ">=0.180.0" },
+  "devDependencies": { "three": "^0.187.0", "@types/three": "^0.187.0" }
+}

@@ -1,0 +1,761 @@
+/**
+ * @threejs-nextgen/core
+ *
+ * A deliberately small HDR render pipeline that every plugin composes through:
+ *
+ *   [depth prepass]* -> effect.prepare() -> scene (HDR, depth) -> effect.render() chain -> tonemap -> canvas
+ *
+ *   * only when an enabled effect asks for it (`needsDepthPrepass`).
+ *
+ * Effects never own the frame; they receive a {@link FrameContext} and read/write targets
+ * handed to them. That is what lets Strata, Lumina, Atmos and Horde be toggled independently.
+ */
+import {
+  BufferGeometry,
+  Camera,
+  Color,
+  DepthTexture,
+  DoubleSide,
+  Float32BufferAttribute,
+  FloatType,
+  FrontSide,
+  GLSL3,
+  HalfFloatType,
+  LinearFilter,
+  Matrix4,
+  Mesh,
+  MeshDepthMaterial,
+  NearestFilter,
+  NoBlending,
+  NoToneMapping,
+  OrthographicCamera,
+  PerspectiveCamera,
+  RGBAFormat,
+  RawShaderMaterial,
+  Scene,
+  Texture,
+  UnsignedByteType,
+  Vector2,
+  Vector3,
+  WebGLRenderTarget,
+  WebGLRenderer,
+} from 'three';
+import type { IUniform, Material, Object3D } from 'three';
+
+// ---------------------------------------------------------------------------------------------
+// Frame context + effect interface
+// ---------------------------------------------------------------------------------------------
+
+export interface FrameContext {
+  renderer: WebGLRenderer;
+  scene: Scene;
+  camera: PerspectiveCamera;
+  /** Internal render resolution in pixels (drawing buffer size x renderScale). */
+  width: number;
+  height: number;
+  /** Seconds since pipeline creation / since previous frame. */
+  time: number;
+  delta: number;
+  /** Monotonic frame counter (use for temporal jitter / amortisation schedules). */
+  frame: number;
+
+  /**
+   * Scene depth. During `prepare()` this is the *prepass* depth (if a prepass ran, else last
+   * frame's depth). During `render()` it is the depth of the main scene pass of this frame.
+   * Standard perspective depth in [0,1], NOT reversed, NOT logarithmic.
+   */
+  depthTexture: DepthTexture;
+  /** True when `depthTexture` was rendered this frame (prepass or main pass). */
+  depthIsCurrent: boolean;
+
+  near: number;
+  far: number;
+  view: Matrix4;
+  projection: Matrix4;
+  invProjection: Matrix4;
+  /** camera.matrixWorld */
+  invView: Matrix4;
+  viewProjection: Matrix4;
+  invViewProjection: Matrix4;
+  /** Previous frame's view-projection, for temporal reprojection. */
+  prevViewProjection: Matrix4;
+  cameraPosition: Vector3;
+
+  /**
+   * Blackboard for cross-plugin data. Plugins publish well-known keys so others can consume
+   * them without importing each other. Reserved keys:
+   *   'sunDirection'  Vector3  unit vector pointing TOWARDS the sun/moon (world space)
+   *   'sunColor'      Color    linear radiance scale of the key light
+   *   'skyColor'      Color    average sky radiance (cheap ambient fallback)
+   *   'wetness'       number   0..1 global surface wetness
+   */
+  shared: Map<string, unknown>;
+}
+
+export interface Effect {
+  readonly name: string;
+  enabled: boolean;
+  /** Ask the pipeline for a depth-only prepass so `prepare()` can use current-frame depth. */
+  needsDepthPrepass?: boolean;
+  /** Called when the internal resolution changes. */
+  setSize?(width: number, height: number): void;
+  /** Runs before the main scene render (update volumes, shadow masks, uniforms on materials...). */
+  prepare?(ctx: FrameContext): void;
+  /**
+   * Post stage. Read `input` (linear HDR scene colour), write the full result into `output`.
+   * If omitted the effect is prepare-only and does not take part in the post chain.
+   */
+  render?(ctx: FrameContext, input: Texture, output: WebGLRenderTarget): void;
+  dispose(): void;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fullscreen pass helper
+// ---------------------------------------------------------------------------------------------
+
+const FS_VERT = /* glsl */ `
+precision highp float;
+in vec3 position;
+in vec2 uv;
+out vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = vec4(position.xy, 0.0, 1.0);
+}`;
+
+const FS_HEADER = /* glsl */ `
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+precision highp sampler3D;
+precision highp sampler2DArray;
+in vec2 vUv;
+`;
+
+let fsGeometry: BufferGeometry | null = null;
+const fsCamera = new OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+function fullscreenGeometry(): BufferGeometry {
+  if (!fsGeometry) {
+    fsGeometry = new BufferGeometry();
+    fsGeometry.setAttribute('position', new Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3));
+    fsGeometry.setAttribute('uv', new Float32BufferAttribute([0, 0, 2, 0, 0, 2], 2));
+  }
+  return fsGeometry;
+}
+
+export interface FullscreenPassOptions {
+  /**
+   * GLSL ES 3.00 fragment body. A header with precision qualifiers and `in vec2 vUv;` is
+   * prepended for you. Declare your own outputs, e.g. `out vec4 fragColor;` (or several
+   * `layout(location = n) out ...` for MRT).
+   */
+  fragmentShader: string;
+  uniforms?: Record<string, IUniform>;
+  defines?: Record<string, string | number | boolean>;
+  /** Optional blending override (default: NoBlending, no depth test/write). */
+  configure?(material: RawShaderMaterial): void;
+}
+
+/** One big triangle + a RawShaderMaterial. The workhorse of every screen-space effect. */
+export class FullscreenPass {
+  readonly material: RawShaderMaterial;
+  readonly uniforms: Record<string, IUniform>;
+  private readonly mesh: Mesh;
+
+  constructor(options: FullscreenPassOptions) {
+    this.uniforms = options.uniforms ?? {};
+    this.material = new RawShaderMaterial({
+      glslVersion: GLSL3,
+      vertexShader: FS_VERT,
+      fragmentShader: FS_HEADER + options.fragmentShader,
+      uniforms: this.uniforms,
+      defines: options.defines ?? {},
+      depthTest: false,
+      depthWrite: false,
+      blending: NoBlending,
+      toneMapped: false,
+    });
+    options.configure?.(this.material);
+    this.mesh = new Mesh(fullscreenGeometry(), this.material);
+    this.mesh.frustumCulled = false;
+  }
+
+  /** Render into `target` (null = canvas). Does not clear unless `clear` is true. */
+  render(renderer: WebGLRenderer, target: WebGLRenderTarget | null, clear = false): void {
+    const prevTarget = renderer.getRenderTarget();
+    const prevAutoClear = renderer.autoClear;
+    renderer.autoClear = clear;
+    renderer.setRenderTarget(target);
+    renderer.render(this.mesh, fsCamera);
+    renderer.setRenderTarget(prevTarget);
+    renderer.autoClear = prevAutoClear;
+  }
+
+  dispose(): void {
+    this.material.dispose();
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared GLSL
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Common GLSL helpers. Paste into a fragment shader with `${GLSL_COMMON}`.
+ * All functions are pure (take what they need as parameters).
+ */
+export const GLSL_COMMON = /* glsl */ `
+#ifndef NEXTGEN_COMMON
+#define NEXTGEN_COMMON
+#define PI 3.141592653589793
+#define TAU 6.283185307179586
+
+// Perspective depth-buffer value [0,1] -> positive linear view-space distance along -Z.
+float linearizeDepth(float d, float near, float far) {
+  float z = d * 2.0 - 1.0;
+  return (2.0 * near * far) / (far + near - z * (far - near));
+}
+// View-space position (camera looks down -Z) from uv + depth-buffer value.
+vec3 viewPosFromDepth(vec2 uv, float d, mat4 invProjection) {
+  vec4 clip = vec4(uv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
+  vec4 v = invProjection * clip;
+  return v.xyz / v.w;
+}
+vec3 worldPosFromDepth(vec2 uv, float d, mat4 invViewProjection) {
+  vec4 clip = vec4(uv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
+  vec4 w = invViewProjection * clip;
+  return w.xyz / w.w;
+}
+// View-space normal reconstructed from depth, picking the smaller derivative on each axis
+// so silhouettes do not smear. texel = 1.0 / resolution.
+vec3 viewNormalFromDepth(sampler2D depthTex, vec2 uv, vec2 texel, mat4 invProjection) {
+  float dc = texture(depthTex, uv).x;
+  vec3 pc = viewPosFromDepth(uv, dc, invProjection);
+  vec2 uvl = uv - vec2(texel.x, 0.0), uvr = uv + vec2(texel.x, 0.0);
+  vec2 uvd = uv - vec2(0.0, texel.y), uvu = uv + vec2(0.0, texel.y);
+  vec3 pl = viewPosFromDepth(uvl, texture(depthTex, uvl).x, invProjection);
+  vec3 pr = viewPosFromDepth(uvr, texture(depthTex, uvr).x, invProjection);
+  vec3 pd = viewPosFromDepth(uvd, texture(depthTex, uvd).x, invProjection);
+  vec3 pu = viewPosFromDepth(uvu, texture(depthTex, uvu).x, invProjection);
+  vec3 dx = abs(pr.z - pc.z) < abs(pc.z - pl.z) ? pr - pc : pc - pl;
+  vec3 dy = abs(pu.z - pc.z) < abs(pc.z - pd.z) ? pu - pc : pc - pd;
+  return normalize(cross(dx, dy));
+}
+// Interleaved gradient noise (Jimenez). Great with temporal accumulation: offset by frame.
+float ign(vec2 pixel, float frame) {
+  pixel += 5.588238 * mod(frame, 64.0);
+  return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
+}
+float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+vec2 octEncode(vec3 n) {
+  n /= (abs(n.x) + abs(n.y) + abs(n.z));
+  vec2 o = n.z >= 0.0 ? n.xy : (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+  return o * 0.5 + 0.5;
+}
+vec3 octDecode(vec2 e) {
+  e = e * 2.0 - 1.0;
+  vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+  float t = max(-n.z, 0.0);
+  n.xy += vec2(n.x >= 0.0 ? -t : t, n.y >= 0.0 ? -t : t);
+  return normalize(n);
+}
+#endif
+`;
+
+// ---------------------------------------------------------------------------------------------
+// Output (tone map + sRGB) pass
+// ---------------------------------------------------------------------------------------------
+
+export type ToneMapping = 'aces' | 'agx' | 'neutral' | 'none';
+const TONEMAP_ID: Record<ToneMapping, number> = { none: 0, aces: 1, agx: 2, neutral: 3 };
+
+const OUTPUT_FRAG = /* glsl */ `
+uniform sampler2D tInput;
+uniform float uExposure;
+uniform int uToneMapping;
+uniform float uDither;
+uniform float uVignette;
+out vec4 fragColor;
+
+vec3 aces(vec3 x) {
+  // Stephen Hill's fitted ACES (RRT+ODT)
+  const mat3 inM = mat3(0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777);
+  const mat3 outM = mat3(1.60475, -0.10208, -0.00327, -0.53108, 1.10813, -0.07276, -0.07367, -0.00605, 1.07602);
+  x = inM * x;
+  vec3 a = x * (x + 0.0245786) - 0.000090537;
+  vec3 b = x * (0.983729 * x + 0.4329510) + 0.238081;
+  return clamp(outM * (a / b), 0.0, 1.0);
+}
+vec3 agx(vec3 c) {
+  const mat3 inM = mat3(0.842479062253094, 0.0423282422610123, 0.0423756549057051,
+                        0.0784335999999992, 0.878468636469772, 0.0784336,
+                        0.0792237451477643, 0.0791661274605434, 0.879142973793104);
+  const mat3 outM = mat3(1.19687900512017, -0.0528968517574562, -0.0529716355144438,
+                         -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
+                         -0.0990297440797205, -0.0989611768448433, 1.15107367264116);
+  c = inM * c;
+  c = clamp((log2(max(c, 1e-10)) + 12.47393) / 16.5, 0.0, 1.0);
+  vec3 c2 = c * c, c4 = c2 * c2;
+  c = 15.5 * c4 * c2 - 40.14 * c4 * c + 31.96 * c4 - 6.868 * c2 * c + 0.4298 * c2 + 0.1191 * c - 0.00232;
+  c = outM * c;
+  return pow(clamp(c, 0.0, 1.0), vec3(2.2)); // back to linear; sRGB OETF applied below
+}
+vec3 neutral(vec3 c) {
+  // Khronos PBR Neutral
+  float x = min(c.r, min(c.g, c.b));
+  float offset = x < 0.08 ? x - 6.25 * x * x : 0.04;
+  c -= offset;
+  float peak = max(c.r, max(c.g, c.b));
+  const float startCompression = 0.8 - 0.04;
+  if (peak < startCompression) return c;
+  float d = 1.0 - startCompression;
+  float newPeak = 1.0 - d * d / (peak + d - startCompression);
+  c *= newPeak / peak;
+  float g = 1.0 - 1.0 / (0.15 * (peak - newPeak) + 1.0);
+  return mix(c, vec3(newPeak), g);
+}
+vec3 srgbOETF(vec3 c) {
+  return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+}
+void main() {
+  vec3 c = max(texture(tInput, vUv).rgb, 0.0) * uExposure;
+  vec2 q = vUv - 0.5;
+  c *= mix(1.0, smoothstep(0.85, 0.2, dot(q, q) * 1.6), uVignette);
+  if (uToneMapping == 1) c = aces(c);
+  else if (uToneMapping == 2) c = agx(c);
+  else if (uToneMapping == 3) c = neutral(c);
+  c = srgbOETF(clamp(c, 0.0, 1.0));
+  // triangular-ish dither kills banding in dark gradients (night scenes!)
+  float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+  c += (n - 0.5) * uDither / 255.0;
+  fragColor = vec4(c, 1.0);
+}`;
+
+// ---------------------------------------------------------------------------------------------
+// Pipeline
+// ---------------------------------------------------------------------------------------------
+
+export interface PipelineOptions {
+  /** Internal resolution multiplier (0.25..2). Lower = faster. Default 1. */
+  renderScale?: number;
+  /** MSAA samples for the main scene pass. Default 0 (effects usually prefer temporal AA). */
+  samples?: number;
+  toneMapping?: ToneMapping;
+  exposure?: number;
+  /**
+   * If set, the pipeline adapts `renderScale` every frame to hold this frame rate
+   * (dynamic resolution). E.g. 120. Leave undefined to disable.
+   */
+  targetFps?: number;
+  minRenderScale?: number;
+  maxRenderScale?: number;
+}
+
+/**
+ * Per-object override for the depth prepass. Objects that deform vertices in a custom shader
+ * (GPU skinning via textures, wind, ...) should set `object.userData.nextgenDepthMaterial`
+ * (or three's `object.customDepthMaterial`) so their prepass depth matches their shaded depth.
+ * Set `object.userData.nextgenNoPrepass = true` to skip an object entirely.
+ */
+export class NextGenPipeline {
+  readonly renderer: WebGLRenderer;
+  readonly effects: Effect[] = [];
+  readonly shared = new Map<string, unknown>();
+
+  renderScale: number;
+  toneMapping: ToneMapping;
+  exposure: number;
+  dither = 1;
+  vignette = 0;
+  targetFps: number | undefined;
+  minRenderScale: number;
+  maxRenderScale: number;
+  /** When false the pipeline is bypassed entirely: plain `renderer.render(scene, camera)`. */
+  enabled = true;
+
+  /** Milliseconds, exponentially smoothed CPU frame time as seen by the pipeline. */
+  frameTimeMs = 16.7;
+
+  private readonly samples: number;
+  private sceneTarget: WebGLRenderTarget;
+  private prepassTarget: WebGLRenderTarget | null = null;
+  private pingPong: [WebGLRenderTarget, WebGLRenderTarget] | null = null;
+  private readonly outputPass: FullscreenPass;
+  private readonly depthMaterials: [MeshDepthMaterial, MeshDepthMaterial];
+  private readonly ctx: FrameContext;
+  private readonly size = new Vector2();
+  private width = 0;
+  private height = 0;
+  private startTime = performance.now();
+  private lastTime = performance.now();
+  private frame = 0;
+  private hasPrevViewProjection = false;
+  private readonly swapped: Array<[Mesh, Material | Material[]]> = [];
+  private readonly hidden: Object3D[] = [];
+
+  constructor(renderer: WebGLRenderer, options: PipelineOptions = {}) {
+    if (!renderer.capabilities.isWebGL2) throw new Error('@threejs-nextgen requires WebGL2');
+    this.renderer = renderer;
+    this.renderScale = options.renderScale ?? 1;
+    this.samples = options.samples ?? 0;
+    this.toneMapping = options.toneMapping ?? 'agx';
+    this.exposure = options.exposure ?? 1;
+    this.targetFps = options.targetFps;
+    this.minRenderScale = options.minRenderScale ?? 0.5;
+    this.maxRenderScale = options.maxRenderScale ?? 1;
+
+    this.sceneTarget = this.makeSceneTarget(1, 1, this.samples);
+    this.outputPass = new FullscreenPass({
+      fragmentShader: OUTPUT_FRAG,
+      uniforms: {
+        tInput: { value: null },
+        uExposure: { value: 1 },
+        uToneMapping: { value: 0 },
+        uDither: { value: 1 },
+        uVignette: { value: 0 },
+      },
+    });
+    const front = new MeshDepthMaterial({ side: FrontSide });
+    const both = new MeshDepthMaterial({ side: DoubleSide });
+    front.colorWrite = both.colorWrite = false;
+    this.depthMaterials = [front, both];
+
+    this.ctx = {
+      renderer,
+      scene: null as unknown as Scene,
+      camera: null as unknown as PerspectiveCamera,
+      width: 1,
+      height: 1,
+      time: 0,
+      delta: 0,
+      frame: 0,
+      depthTexture: this.sceneTarget.depthTexture as DepthTexture,
+      depthIsCurrent: false,
+      near: 0.1,
+      far: 1000,
+      view: new Matrix4(),
+      projection: new Matrix4(),
+      invProjection: new Matrix4(),
+      invView: new Matrix4(),
+      viewProjection: new Matrix4(),
+      invViewProjection: new Matrix4(),
+      prevViewProjection: new Matrix4(),
+      cameraPosition: new Vector3(),
+      shared: this.shared,
+    };
+  }
+
+  addEffect<T extends Effect>(effect: T): T {
+    this.effects.push(effect);
+    if (this.width > 0) effect.setSize?.(this.width, this.height);
+    return effect;
+  }
+
+  removeEffect(effect: Effect): void {
+    const i = this.effects.indexOf(effect);
+    if (i >= 0) this.effects.splice(i, 1);
+  }
+
+  getEffect<T extends Effect>(name: string): T | undefined {
+    return this.effects.find((e) => e.name === name) as T | undefined;
+  }
+
+  /** Current internal resolution. */
+  getSize(target = new Vector2()): Vector2 {
+    return target.set(this.width, this.height);
+  }
+
+  render(scene: Scene, camera: PerspectiveCamera): void {
+    const renderer = this.renderer;
+    const now = performance.now();
+    const deltaMs = Math.min(now - this.lastTime, 250);
+    this.lastTime = now;
+    this.frameTimeMs += (deltaMs - this.frameTimeMs) * 0.1;
+    this.adaptResolution();
+
+    if (!this.enabled) {
+      renderer.setRenderTarget(null);
+      renderer.render(scene, camera);
+      return;
+    }
+
+    this.syncSize();
+
+    scene.updateMatrixWorld();
+    if (camera.parent === null) camera.updateMatrixWorld();
+
+    const ctx = this.ctx;
+    ctx.scene = scene;
+    ctx.camera = camera;
+    ctx.width = this.width;
+    ctx.height = this.height;
+    ctx.time = (now - this.startTime) / 1000;
+    ctx.delta = deltaMs / 1000;
+    ctx.frame = this.frame;
+    ctx.near = camera.near;
+    ctx.far = camera.far;
+    ctx.view.copy(camera.matrixWorldInverse);
+    ctx.projection.copy(camera.projectionMatrix);
+    ctx.invProjection.copy(camera.projectionMatrixInverse);
+    ctx.invView.copy(camera.matrixWorld);
+    if (this.hasPrevViewProjection) ctx.prevViewProjection.copy(ctx.viewProjection);
+    ctx.viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    if (!this.hasPrevViewProjection) ctx.prevViewProjection.copy(ctx.viewProjection);
+    this.hasPrevViewProjection = true;
+    ctx.invViewProjection.copy(ctx.viewProjection).invert();
+    ctx.cameraPosition.setFromMatrixPosition(camera.matrixWorld);
+
+    const active = this.effects.filter((e) => e.enabled);
+    const prevToneMapping = renderer.toneMapping;
+    const prevAutoClear = renderer.autoClear;
+    renderer.toneMapping = NoToneMapping;
+    renderer.autoClear = true;
+
+    // 1. optional depth prepass
+    if (active.some((e) => e.needsDepthPrepass)) {
+      this.renderDepthPrepass(scene, camera);
+      ctx.depthTexture = this.prepassTarget!.depthTexture as DepthTexture;
+      ctx.depthIsCurrent = true;
+    } else {
+      ctx.depthTexture = this.sceneTarget.depthTexture as DepthTexture;
+      ctx.depthIsCurrent = false;
+    }
+
+    // 2. prepare hooks
+    for (const e of active) e.prepare?.(ctx);
+
+    // 3. main scene pass (linear HDR)
+    renderer.setRenderTarget(this.sceneTarget);
+    renderer.render(scene, camera);
+    ctx.depthTexture = this.sceneTarget.depthTexture as DepthTexture;
+    ctx.depthIsCurrent = true;
+
+    // 4. post chain
+    let input: Texture = this.sceneTarget.texture;
+    const post = active.filter((e) => e.render);
+    if (post.length > 0) {
+      const pp = this.ensurePingPong();
+      let i = 0;
+      for (const e of post) {
+        const out = pp[i];
+        e.render!(ctx, input, out);
+        input = out.texture;
+        i = 1 - i;
+      }
+    }
+
+    // 5. output
+    const u = this.outputPass.uniforms;
+    u.tInput.value = input;
+    u.uExposure.value = this.exposure;
+    u.uToneMapping.value = TONEMAP_ID[this.toneMapping];
+    u.uDither.value = this.dither;
+    u.uVignette.value = this.vignette;
+    this.outputPass.render(renderer, null);
+
+    renderer.toneMapping = prevToneMapping;
+    renderer.autoClear = prevAutoClear;
+    renderer.setRenderTarget(null);
+    this.frame++;
+  }
+
+  dispose(): void {
+    for (const e of this.effects) e.dispose();
+    this.sceneTarget.dispose();
+    this.prepassTarget?.dispose();
+    this.pingPong?.forEach((t) => t.dispose());
+    this.outputPass.dispose();
+    this.depthMaterials.forEach((m) => m.dispose());
+  }
+
+  // -- internals ------------------------------------------------------------------------------
+
+  private makeSceneTarget(w: number, h: number, samples: number): WebGLRenderTarget {
+    const depthTexture = new DepthTexture(w, h, FloatType);
+    depthTexture.minFilter = depthTexture.magFilter = NearestFilter;
+    return new WebGLRenderTarget(w, h, {
+      type: HalfFloatType,
+      format: RGBAFormat,
+      minFilter: LinearFilter,
+      magFilter: LinearFilter,
+      depthBuffer: true,
+      depthTexture,
+      samples,
+      generateMipmaps: false,
+    });
+  }
+
+  private ensurePingPong(): [WebGLRenderTarget, WebGLRenderTarget] {
+    if (!this.pingPong) {
+      const make = () =>
+        new WebGLRenderTarget(this.width, this.height, {
+          type: HalfFloatType,
+          format: RGBAFormat,
+          minFilter: LinearFilter,
+          magFilter: LinearFilter,
+          depthBuffer: false,
+          generateMipmaps: false,
+        });
+      this.pingPong = [make(), make()];
+    }
+    return this.pingPong;
+  }
+
+  private syncSize(): void {
+    this.renderer.getDrawingBufferSize(this.size);
+    const w = Math.max(1, Math.round(this.size.x * this.renderScale));
+    const h = Math.max(1, Math.round(this.size.y * this.renderScale));
+    if (w === this.width && h === this.height) return;
+    this.width = w;
+    this.height = h;
+    this.sceneTarget.setSize(w, h);
+    this.prepassTarget?.setSize(w, h);
+    this.pingPong?.forEach((t) => t.setSize(w, h));
+    for (const e of this.effects) e.setSize?.(w, h);
+  }
+
+  private adaptResolution(): void {
+    if (!this.targetFps) return;
+    const budget = 1000 / this.targetFps;
+    // Proportional controller on pixel count; quantised so targets are not reallocated every frame.
+    const ratio = budget / this.frameTimeMs;
+    if (ratio < 0.93 || ratio > 1.12) {
+      const next = this.renderScale * Math.sqrt(Math.min(Math.max(ratio, 0.8), 1.1));
+      const q = Math.round(Math.min(Math.max(next, this.minRenderScale), this.maxRenderScale) * 20) / 20;
+      if (q !== this.renderScale) {
+        this.renderScale = q;
+        this.frameTimeMs = budget; // let the change settle before reacting again
+      }
+    }
+  }
+
+  private renderDepthPrepass(scene: Scene, camera: Camera): void {
+    const renderer = this.renderer;
+    if (!this.prepassTarget) {
+      const depthTexture = new DepthTexture(this.width, this.height, FloatType);
+      depthTexture.minFilter = depthTexture.magFilter = NearestFilter;
+      this.prepassTarget = new WebGLRenderTarget(this.width, this.height, {
+        type: UnsignedByteType,
+        depthBuffer: true,
+        depthTexture,
+        generateMipmaps: false,
+      });
+    }
+    const swapped = this.swapped;
+    const hidden = this.hidden;
+    swapped.length = 0;
+    hidden.length = 0;
+    const [front, both] = this.depthMaterials;
+
+    scene.traverseVisible((obj) => {
+      const o = obj as Mesh;
+      if ((o as unknown as { isMesh?: boolean }).isMesh) {
+        const mat = (Array.isArray(o.material) ? o.material[0] : o.material) as Material | undefined;
+        if (!mat || o.userData.nextgenNoPrepass || mat.transparent || !mat.depthWrite || !mat.visible) {
+          hidden.push(o);
+          return;
+        }
+        const override: Material =
+          (o.userData.nextgenDepthMaterial as Material | undefined) ??
+          o.customDepthMaterial ??
+          (mat.side === FrontSide ? front : both);
+        swapped.push([o, o.material]);
+        o.material = override;
+      } else if (
+        (obj as unknown as { isPoints?: boolean }).isPoints ||
+        (obj as unknown as { isLine?: boolean }).isLine ||
+        (obj as unknown as { isSprite?: boolean }).isSprite
+      ) {
+        hidden.push(obj);
+      }
+    });
+    for (const o of hidden) o.visible = false;
+
+    const prevBackground = scene.background;
+    scene.background = null;
+    renderer.setRenderTarget(this.prepassTarget);
+    renderer.render(scene, camera);
+    scene.background = prevBackground;
+
+    for (const [o, m] of swapped) o.material = m;
+    for (const o of hidden) o.visible = true;
+    swapped.length = 0;
+    hidden.length = 0;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// WASM helpers (raw wasm32-unknown-unknown modules, no bindgen)
+// ---------------------------------------------------------------------------------------------
+
+export interface WasmBaseExports {
+  memory: WebAssembly.Memory;
+  alloc(size: number): number;
+  dealloc(ptr: number, size: number): void;
+}
+
+export interface WasmModule<T extends WasmBaseExports> {
+  exports: T;
+  memory: WebAssembly.Memory;
+  /** Typed views into linear memory. Always re-request after any call that may allocate. */
+  u8(ptr: number, len: number): Uint8Array;
+  u16(ptr: number, len: number): Uint16Array;
+  u32(ptr: number, len: number): Uint32Array;
+  i32(ptr: number, len: number): Int32Array;
+  f32(ptr: number, len: number): Float32Array;
+  /** Copy a typed array into wasm memory; returns the pointer (caller frees with `free`). */
+  copyIn(data: ArrayBufferView): number;
+  free(ptr: number, byteLength: number): void;
+}
+
+const moduleCache = new Map<string, Promise<WebAssembly.Module>>();
+
+/**
+ * Instantiate a raw wasm module. Works on the main thread and inside workers.
+ * Compiled modules are cached per URL, so many instances (e.g. one per worker) are cheap.
+ */
+export async function loadWasm<T extends WasmBaseExports>(
+  url: string | URL,
+  imports: WebAssembly.Imports = {},
+): Promise<WasmModule<T>> {
+  const key = url.toString();
+  let compiled = moduleCache.get(key);
+  if (!compiled) {
+    compiled = (async () => {
+      const res = await fetch(key);
+      if (!res.ok) throw new Error(`Failed to fetch wasm: ${key} (${res.status})`);
+      try {
+        return await WebAssembly.compileStreaming(res.clone());
+      } catch {
+        return await WebAssembly.compile(await res.arrayBuffer());
+      }
+    })();
+    moduleCache.set(key, compiled);
+  }
+  const instance = await WebAssembly.instantiate(await compiled, imports);
+  return wrapWasm<T>(instance);
+}
+
+export function wrapWasm<T extends WasmBaseExports>(instance: WebAssembly.Instance): WasmModule<T> {
+  const exports = instance.exports as unknown as T;
+  const memory = exports.memory;
+  return {
+    exports,
+    memory,
+    u8: (p, n) => new Uint8Array(memory.buffer, p, n),
+    u16: (p, n) => new Uint16Array(memory.buffer, p, n),
+    u32: (p, n) => new Uint32Array(memory.buffer, p, n),
+    i32: (p, n) => new Int32Array(memory.buffer, p, n),
+    f32: (p, n) => new Float32Array(memory.buffer, p, n),
+    copyIn(data) {
+      const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      const ptr = exports.alloc(bytes.byteLength);
+      new Uint8Array(memory.buffer, ptr, bytes.byteLength).set(bytes);
+      return ptr;
+    },
+    free: (p, n) => exports.dealloc(p, n),
+  };
+}
+
+export { Color };

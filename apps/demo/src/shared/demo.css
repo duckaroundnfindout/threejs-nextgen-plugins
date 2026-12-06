@@ -1,0 +1,13 @@
+:root { color-scheme: dark; --ng-accent: #7df9c1; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: #05060a; color: #e8ecf4;
+  font: 13px/1.4 ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Inter, sans-serif; }
+canvas { display: block; width: 100vw; height: 100vh; }
+.ng-header { position: fixed; left: 16px; top: 12px; pointer-events: none; text-shadow: 0 1px 8px #000a; z-index: 5; }
+.ng-header a { pointer-events: auto; color: var(--ng-accent); text-decoration: none; font-size: 12px; letter-spacing: .04em; }
+.ng-header h1 { margin: 4px 0 2px; font-size: 22px; font-weight: 650; letter-spacing: -.01em; }
+.ng-header p { margin: 0; opacity: .7; max-width: 46ch; }
+.ng-hud { position: fixed; left: 16px; bottom: 12px; display: flex; flex-wrap: wrap; gap: 4px 14px; max-width: 70vw;
+  font: 11px/1.5 ui-monospace, 'JetBrains Mono', Menlo, monospace; background: #0009; backdrop-filter: blur(8px);
+  padding: 6px 10px; border-radius: 8px; border: 1px solid #fff1; z-index: 5; }
+.ng-hud b { color: var(--ng-accent); font-weight: 500; margin-right: 4px; }
+.lil-gui { --background-color: #0b0d14e6; --title-background-color: #141826; --focus-color: #2a3350; --number-color: var(--ng-accent); --string-color: var(--ng-accent); }

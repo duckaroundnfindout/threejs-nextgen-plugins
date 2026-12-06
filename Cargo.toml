@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["packages/strata/crate", "packages/lumina/crate", "packages/atmos/crate", "packages/horde/crate"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

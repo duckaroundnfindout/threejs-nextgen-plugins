@@ -1,0 +1,19 @@
+{
+  "name": "threejs-nextgen-plugins",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "dev": "pnpm --filter demo dev",
+    "build": "pnpm build:wasm && pnpm --filter demo build",
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "typecheck": "tsc -p tsconfig.json --pretty",
+    "shot": "node scripts/shot.mjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.65.2",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1"
+  }
+}
