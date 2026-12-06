@@ -63,7 +63,7 @@ function asphalt(): { map: Texture; rough: Texture } {
     // patches / repairs
     for (let i = 0; i < 26; i++) {
       const v = r() < 0.5 ? 30 : 95;
-      g.fillStyle = `rgba(${v},${v},${v + 2},0.18)`;
+      g.fillStyle = `rgba(${v},${v},${v + 2},0.07)`;
       g.beginPath();
       g.ellipse(r() * s, r() * s, 40 + r() * 140, 30 + r() * 90, r() * 3, 0, Math.PI * 2);
       g.fill();

@@ -110,7 +110,7 @@ fFog.add(atmos.state, 'fogFalloff', 0.002, 0.3, 0.001).name('fog falloff').liste
 fFog.add(atmos.state, 'haze', 0.2, 8, 0.05).listen();
 fFog.add(atmos.state, 'cityGlow', 0, 3, 0.01).name('city glow').listen();
 fFog.add(atmos.state, 'starBrightness', 0, 3, 0.01).name('stars').listen();
-fFog.add(atmos.composite, 'shaftStrength', 0, 0.3, 0.005).name('shaft strength');
+fFog.add(atmos.composite, 'shaftStrength', 0, 1, 0.01).name('shaft strength');
 fFog.add(atmos, 'exposureBias', -4, 4, 0.1).name('exposure EV');
 fFog.add(atmos, 'autoExposure');
 const fBloom = gui.addFolder('Bloom');
@@ -131,5 +131,6 @@ demo.start((dt) => {
   const night = atmos.nightFactor;
   set.setNight(Math.max(night, atmos.state.cloudCoverage > 0.9 && atmos.state.rain > 0.5 ? 0.6 : 0));
   pipeline.render(scene, camera);
-  for (const [k, v] of Object.entries(atmos.info)) demo.stat(k, v);
+  const info = atmos.info;
+  for (const k in info) demo.stat(k, info[k]);
 });

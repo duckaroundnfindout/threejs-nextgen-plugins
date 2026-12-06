@@ -141,10 +141,7 @@ export class OcclusionMap {
     const { renderer, scene } = ctx;
     const hidden = this.hidden;
     hidden.length = 0;
-    scene.traverseVisible((o) => {
-      const x = o as Object3D & { isPoints?: boolean; isLine?: boolean; isSprite?: boolean; isLight?: boolean };
-      if (o.userData.atmosNoOcclude || x.isPoints || x.isLine || x.isSprite) hidden.push(o);
-    });
+    scene.traverseVisible(this.collectHidden);
     for (const o of extraHidden) hidden.push(o);
     for (const o of hidden) o.visible = false;
     const prevOverride = scene.overrideMaterial;
@@ -168,6 +165,11 @@ export class OcclusionMap {
     (this.uniforms.uOccTop.value as Vector3).set(top, cam.near, cam.far - cam.near);
     return true;
   }
+
+  private readonly collectHidden = (o: Object3D): void => {
+    const x = o as Object3D & { isPoints?: boolean; isLine?: boolean; isSprite?: boolean };
+    if (o.userData.atmosNoOcclude || x.isPoints || x.isLine || x.isSprite) this.hidden.push(o);
+  };
 
   dispose(): void {
     this.rt.dispose();

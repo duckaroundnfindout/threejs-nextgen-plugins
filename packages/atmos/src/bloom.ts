@@ -97,7 +97,6 @@ void main() {
   vec3 rel = wp - uCamPos;
   float dist = d >= 1.0 ? 3000.0 : length(rel);
   float fog = 1.0 - exp(-fogOD(uCamPos.y, rel.y / max(length(rel), 1e-4), dist));
-  float k = uStrength + uFogGlow * fog;
   vec3 bloom = texture(tBloom, vUv).rgb / uLevels;
   if (uDroplets > 0.0) {
     vec3 dr = droplets(vUv, uTime);
@@ -107,7 +106,12 @@ void main() {
       col = mix(col, mix(refr, blurred, 0.6) * 1.05, dr.z * uDroplets);
     }
   }
-  fragColor = vec4(mix(col, bloom, clamp(k, 0.0, 0.9)), 1.0);
+  // regular bloom: energy-conserving lerp (Jimenez 2014). Fog glow (multiple scattering of bright
+  // sources in the fog): only ADD the halo where it is brighter than the pixel, so fog spreads light
+  // around lamps without blurring/dulling the rest of the image.
+  col = mix(col, bloom, clamp(uStrength, 0.0, 0.9));
+  col += max(bloom - col, vec3(0.0)) * clamp(uFogGlow * fog, 0.0, 0.9);
+  fragColor = vec4(col, 1.0);
 }`;
 
 export class AtmosBloom implements Effect {

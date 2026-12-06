@@ -49,6 +49,8 @@ export { AtmosComposite } from './composite';
 export { PRESETS, QUALITY, DEFAULT_WEATHER } from './params';
 export type { AtmosPresetName, AtmosQuality, QualitySettings, WeatherState } from './params';
 export { moonPhaseForDate } from './astro';
+/** GLSL with `atmosRainExposure(worldPos)` / `atmosOccHeightAt(uv)`; needs uniforms tOcc, uOccRect, uOccTop, uRainSlant (see `atmos.rainOcclusion.uniforms`). */
+export { OCCLUSION_GLSL } from './rain';
 
 /**
  * `ctx.shared.get('atmos.rainOcclusion')`: top-down depth map of everything that blocks rain.
@@ -621,8 +623,8 @@ export class Atmos {
     const keyL = (0.2126 * this.keyGround.r + 0.7152 * this.keyGround.g + 0.0722 * this.keyGround.b) * Math.max(this.keyDir.y, 0);
     const overcast = 1 - 0.85 * smoothstep(0.55, 0.95, cloudsOn ? s.cloudCoverage : 0);
     const E = (keyL * overcast * (flash > 0.02 ? 0 : 1) + Math.PI * ambL) * (30 / this.sunIntensity) + 0.004;
-    // 0.84 * E^-0.484: ~0.17 at clear noon, ~2.2 on a rainy city night (calibrated by eye on the demo)
-    const target = Math.min(this.maxExposure, 0.84 * Math.pow(E, -0.484)) * Math.pow(2, this.exposureBias);
+    // 0.71 * E^-0.434: ~0.17 at clear noon, ~2.2 on a rainy city night (calibrated by eye on the demo)
+    const target = Math.min(this.maxExposure, 0.71 * Math.pow(E, -0.434)) * Math.pow(2, this.exposureBias);
     const k = 1 - Math.exp(-dt * 1.5);
     this.exposure = this.exposure + (target - this.exposure) * (this.frameCounter < 3 ? 1 : k);
     if (this.autoExposure) this.pipeline.exposure = this.exposure;
@@ -817,24 +819,34 @@ export class Atmos {
     return Math.abs(this.lastMoon.x - m.x) + Math.abs(this.lastMoon.y - m.y) + Math.abs(this.lastMoon.z - m.z) > 1e-3;
   }
 
-  /** Stats for HUDs. */
+  /** Trigger a lightning strike now (needs `weather.lightning > 0` and the lightning feature). */
+  strikeLightning(): void {
+    if (this.flash.t < 0) this.flash.next = 0;
+  }
+
+  private readonly infoObj: Record<string, string | number> = {};
+  private readonly gpuMs = (k: string): string | number => {
+    const v = this.gpuTimer.ms.get(k);
+    return v === undefined ? '-' : Math.round(v * 100) / 100;
+  };
+  /** Stats for HUDs (one object, refreshed in place: cheap enough to read every frame). */
   get info(): Record<string, string | number> {
-    const g = this.gpuTimer.ms;
-    const f = (k: string) => (g.has(k) ? Number(g.get(k)!.toFixed(2)) : '-');
-    return {
-      quality: this.qualityName,
-      time: `${Math.floor(this.state.timeOfDay).toString().padStart(2, '0')}:${Math.floor((this.state.timeOfDay % 1) * 60).toString().padStart(2, '0')}`,
-      exposure: Number(this.exposure.toFixed(2)),
-      noise: this.noise.isReady ? `${this.noise.bakeMs.toFixed(0)}ms` : 'baking',
-      cloudRes: this.composite.stats.lowRes,
-      'gpu.composite': f('composite'),
-      'gpu.bloom': f('bloom'),
-      'gpu.luts': f('luts'),
-      'gpu.envCube': f('envCube'),
-      'gpu.pmrem': f('pmrem'),
-      'gpu.occl': f('occlusion'),
-      'gpu.cshadow': f('cloudShadow'),
-    };
+    const o = this.infoObj;
+    const f = this.gpuMs;
+    const h = Math.floor(this.state.timeOfDay), m = Math.floor((this.state.timeOfDay % 1) * 60);
+    o.quality = this.qualityName;
+    o.time = (h < 10 ? '0' : '') + h + ':' + (m < 10 ? '0' : '') + m;
+    o.exposure = Math.round(this.exposure * 100) / 100;
+    o.noise = this.noise.isReady ? Math.round(this.noise.bakeMs) + 'ms' : 'baking';
+    o.cloudRes = this.composite.stats.lowRes;
+    o['gpu.composite'] = f('composite');
+    o['gpu.bloom'] = f('bloom');
+    o['gpu.luts'] = f('luts');
+    o['gpu.envCube'] = f('envCube');
+    o['gpu.pmrem'] = f('pmrem');
+    o['gpu.occl'] = f('occlusion');
+    o['gpu.cshadow'] = f('cloudShadow');
+    return o;
   }
 }
 

@@ -239,7 +239,7 @@ uniform int uSamples;
 uniform float uFrame;
 out vec4 fragColor;
 void main() {
-  if (uLightOn <= 0.0) { fragColor = vec4(0.0); return; }
+  if (uLightOn <= 0.0) { fragColor = vec4(1.0); return; }
   vec2 delta = uLightUv - vUv;
   float dl = length(delta);
   float maxLen = 0.75;
@@ -258,8 +258,10 @@ void main() {
     w *= 0.965;
     uv += stepv;
   }
+  // screen-space visibility of the key light along the ray to it (1 = unoccluded); fades to 1 as
+  // the light leaves the screen so off-screen lights never darken the fog
   float s = acc / max(wsum, 1e-4);
-  fragColor = vec4(s * uLightOn, 0.0, 0.0, 1.0);
+  fragColor = vec4(mix(1.0, s, uLightOn), 0.0, 0.0, 1.0);
 }`;
 
 const COMPOSITE_FRAG = HEAD + /* glsl */ `
@@ -330,15 +332,11 @@ void main() {
     float shadow = texture(tCloudShadow, vec2(0.5)).r;
     float c = dot(dir, uKeyDir);
     float ph = mix(hgPhase(0.65, c), hgPhase(0.1, c), 0.5) * 4.0 * PI;
-    vec3 fogL = (ambU * 0.8 + ambL * 0.35) + uKeyGround * shadow * ph * 0.25 + uCityGlow * 0.35 + uFlash * 0.15;
+    // light shafts = the fog's key-light in-scattering modulated by screen-space light visibility
+    // (occluders carve dark shafts; nothing is added where the light is unoccluded)
+    float vis = uShaftsOn > 0.5 ? mix(1.0, texture(tShafts, vUv).r, uShaftStrength) : 1.0;
+    vec3 fogL = (ambU * 0.8 + ambL * 0.35) + uKeyGround * shadow * ph * 0.25 * vis + uCityGlow * 0.35 + uFlash * 0.15;
     col = col * fogT + fogL * (1.0 - fogT);
-  }
-  if (uShaftsOn > 0.5) {
-    float s = texture(tShafts, vUv).r;
-    float c = dot(dir, uKeyDir);
-    float ph = hgPhase(0.72, c) * 4.0 * PI;
-    float amount = sky ? 1.0 : clamp(dist / 120.0, 0.0, 1.0);
-    col += uKeyGround * s * ph * uShaftStrength * amount * texture(tCloudShadow, vec2(0.5)).r;
   }
   // scotopic (rod) vision: dim regions lose saturation and shift blue (Purkinje)
   if (uNightShift > 0.0) {
@@ -397,7 +395,8 @@ export class AtmosComposite implements Effect {
   steps = 48;
   lightSteps = 4;
   shaftSamples = 32;
-  shaftStrength = 0.06;
+  /** 0..1: how strongly occluders carve shafts into the fog's sun/moon in-scattering. */
+  shaftStrength = 0.85;
   cloudShadowExtentKm = 12;
   /** timings, for HUD */
   readonly stats = { lowRes: '0x0' };
@@ -450,7 +449,7 @@ export class AtmosComposite implements Effect {
         tCloudShadow: { value: this.cloudShadow.texture },
         uInvViewProj: { value: new Matrix4() }, uCamPos: { value: new Vector3() },
         uCloudsOn: { value: 1 }, uAerialOn: { value: 1 }, uAerialScale: { value: 1 }, uFogOn: { value: 1 },
-        uShaftsOn: { value: 1 }, uShaftStrength: { value: 0.06 }, uNightShift: { value: 0.7 },
+        uShaftsOn: { value: 1 }, uShaftStrength: { value: 0.85 }, uNightShift: { value: 0.7 },
       }),
     );
     this.shadowPass = new Pass(CLOUD_SHADOW_FRAG, all({ uExtentKm: { value: 12 } }));
