@@ -7,6 +7,7 @@ import { Patina } from '@threejs-nextgen/patina';
 import { createDemo } from '../shared/demo';
 import { buildWorld } from './scene';
 import { createCrowd } from './crowd';
+import { createShowcaseUI, type PluginEntry } from './ui';
 
 const q = new URLSearchParams(location.search);
 const flag = (k: string, d = true) => (q.has(k) ? q.get(k) !== '0' : d);
@@ -22,10 +23,12 @@ const cams: Record<string, [number[], number[]]> = {
 const cam = cams[q.get('cam') ?? 'hero'] ?? cams.hero;
 camera.position.fromArray(cam[0]); demo.controls.target.fromArray(cam[1]);
 
+demo.loading('Loading cars and building the lot…');
 const world = await buildWorld(scene);
 Object.assign(window as any, { world, camera, controls: demo.controls, scene });
 
 const pipeline = new NextGenPipeline(renderer, { toneMapping: 'agx', exposure: 1 });
+demo.loading('Starting lighting and weather…');
 const lumina = await Lumina.create(pipeline, { quality: (q.get('quality') as any) ?? 'high' });
 lumina.enabled = flag('lumina');
 const atmos = await Atmos.create(pipeline, scene, { quality: (q.get('quality') as any) ?? 'high', preset: (q.get('preset') as any) ?? 'rainyNight' });
@@ -44,8 +47,10 @@ const applyLights = () => { for (const l of world.practicalLights) l.visible = s
 applyLights();
 
 // Patina: procedural weathered surfaces, road-marking decals and car shaders
+const patinaSwaps: Array<[any, any, any]> = [];
+let patinaRef: Patina | null = null;
 if (flag('patina')) {
-  const patina = pipeline.addEffect(new Patina());
+  const patina = pipeline.addEffect(new Patina()); patinaRef = patina;
   (window as any).patina = patina;
   const kinds: Record<string, [string, any]> = {
     lot: ['asphalt', { projection: 'top', wear: 0.65 }], asphalt: ['asphalt', { projection: 'top', wear: 0.8 }],
@@ -56,7 +61,7 @@ if (flag('patina')) {
     const k = o.isMesh && !Array.isArray(o.material) ? kinds[o.material.name] : undefined;
     if (!k) return;
     if (!made.has(o.material.name)) made.set(o.material.name, patina.surface(k[0] as any, k[1]));
-    o.material = made.get(o.material.name);
+    const pm = made.get(o.material.name); patinaSwaps.push([o, o.material, pm]); o.material = pm;
   });
   const line = (x: number, z: number, len: number, w: number, rot = 0, color = '#d4d2c6') => patina.decals.add({ type: 'line', position: [x, 0, z], size: [len, w], rotation: rot, color });
   for (let i = -5; i <= 5; i++) { line(i * 3.2 - 1.6, 6, 5.6, 0.12, Math.PI / 2); line(i * 3.2 - 1.6, 17, 5.6, 0.12, Math.PI / 2); }
@@ -73,6 +78,7 @@ if (flag('patina')) {
 }
 
 const crowdState = { count: Number(q.get('crowd') ?? 36) };
+demo.loading('Gathering the crowd…');
 const meet = await createCrowd(scene, renderer, world, crowdState.count);
 (window as any).meet = meet;
 const fH = gui.addFolder('Horde');
@@ -95,7 +101,51 @@ if (lens) {
 gui.add(state, 'practicalLights').onChange(applyLights);
 fA.add(atmos, 'exposureBias', -3, 3);
 
+gui.hide();
+
+// ---- showcase UI: plugin dock, compare, shots, views ---------------------------------------------
+const atmosKeys = ['clouds', 'cloudShadows', 'aerial', 'fog', 'shafts', 'rain', 'splashes', 'wetness'] as const;
+let atmosOn = flag('atmos'), patinaOn = !!patinaRef;
+const plugins: PluginEntry[] = [
+  { id: 'lumina', name: 'Lumina', color: '#ffd36b', tagline: 'Bounce light, soft shadows, reflections, many lights',
+    get: () => lumina.enabled, set: (on) => { lumina.enabled = on; },
+    readout: () => { const g = (lumina as any).stats?.gpu?.lumina; return g !== undefined ? `${Number(g).toFixed(1)} ms GPU` : 'on'; } },
+  { id: 'atmos', name: 'Atmos', color: '#6bc8ff', tagline: 'Rain, puddles, wet surfaces, fog and bloom',
+    get: () => atmosOn, set: (on) => { atmosOn = on; for (const k of atmosKeys) atmos.features[k] = on; if (atmos.bloom) atmos.bloom.enabled = on; },
+    readout: () => `rain ${Math.round(atmos.weather.rain * 100)}%` },
+  ...(lens ? [{ id: 'lens', name: 'Lens', color: '#c49bff', tagline: 'Anti-aliasing and upscaling from fewer pixels',
+    get: () => lens.enabled, set: (on: boolean) => { lens.enabled = on; },
+    readout: () => `${Math.round(lens.stats.renderScale * 100)}% res` } as PluginEntry] : []),
+  ...(patinaRef ? [{ id: 'patina', name: 'Patina', color: '#ff9d6b', tagline: 'Procedural asphalt, brick and concrete, road decals',
+    get: () => patinaOn, set: (on: boolean) => { patinaOn = on; for (const [o, a, b] of patinaSwaps) o.material = on ? b : a; patinaRef!.decals.enabled = on; },
+    readout: () => `${patinaSwaps.length} surfaces` } as PluginEntry] : []),
+  { id: 'horde', name: 'Horde', color: '#7dffb0', tagline: 'Animated spectators simulated in WebAssembly',
+    get: () => meet.crowd.object3d.visible, set: (on) => { meet.crowd.object3d.visible = on; },
+    readout: () => `${meet.count} agents` },
+];
+const shotNames: Record<string, string> = { Hero: 'hero', Low: 'low', Forecourt: 'canopy', Wide: 'wide' };
+cams.low = [[3.6, 1.0, 16.4], [0, 0.7, 11.2]];
+let tween: { t: number; p0: number[]; t0: number[]; p1: number[]; t1: number[] } | null = null;
+const viewNames: Record<string, string> = { Final: 'none', 'Bounce light': 'gi', Occlusion: 'ao', Reflections: 'reflections', Lights: 'lights' };
+const ui = createShowcaseUI({
+  plugins,
+  shots: Object.keys(shotNames),
+  onShot: (n) => { const c = cams[shotNames[n]]; tween = { t: 0, p0: camera.position.toArray(), t0: demo.controls.target.toArray(), p1: c[0], t1: c[1] }; },
+  onTour: (on) => { demo.controls.autoRotate = on; demo.controls.autoRotateSpeed = 0.6; if (on) demo.controls.target.set(0, 0.8, 11.2); },
+  views: Object.keys(viewNames),
+  onView: (n) => { lumina.debugView = viewNames[n] as any; },
+  onAdvanced: (show) => (show ? gui.show() : gui.hide()),
+  perf: () => { const st = (window as any).__stats ?? {}; return { fps: st.fps ?? 0, ms: st.fps ? 1000 / st.fps : 0, res: lens?.stats.internal || `${renderer.domElement.width}x${renderer.domElement.height}`, tris: st.triangles ?? 0 }; },
+});
+
 demo.start((dt) => {
+  if (tween) {
+    tween.t = Math.min(1, tween.t + dt / 1.4);
+    const e = tween.t * tween.t * (3 - 2 * tween.t);
+    for (let i = 0; i < 3; i++) { camera.position.setComponent(i, tween.p0[i] + (tween.p1[i] - tween.p0[i]) * e); demo.controls.target.setComponent(i, tween.t0[i] + (tween.t1[i] - tween.t0[i]) * e); }
+    if (tween.t >= 1) tween = null;
+  }
+  ui.update(dt);
   meet.horde.update(dt, camera);
   demo.stat('spectators', meet.count);
   pipeline.render(scene, camera);

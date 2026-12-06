@@ -12,3 +12,12 @@ canvas { display: block; width: 100vw; height: 100vh; }
 .ng-hud b { color: var(--ng-accent); font-weight: 500; margin-right: 4px; }
 .lil-gui { --background-color: #0b0d14e6; --title-background-color: #141826; --focus-color: #2a3350; --number-color: var(--ng-accent); --string-color: var(--ng-accent); }
 .ng-noui .ng-header, .ng-noui .ng-hud, .ng-noui .lil-gui { display: none !important; }
+
+.ng-loading { position: fixed; inset: 0; z-index: 20; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
+  background: radial-gradient(ellipse at center, #121728 0%, #05060b 75%); color: #e9edf7; transition: opacity .5s; }
+.ng-loading.done { opacity: 0; pointer-events: none; }
+.ng-loading h2 { margin: 10px 0 0; font-size: 22px; font-weight: 650; letter-spacing: -.01em; }
+.ng-loading p { margin: 0; opacity: .65; font-size: 13px; }
+.ng-spinner { width: 46px; height: 46px; border-radius: 50%; border: 3px solid #ffffff1f; border-top-color: var(--ng-accent, #8fe9ff); animation: ng-spin .8s linear infinite; }
+@keyframes ng-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .ng-spinner { animation-duration: 2.4s; } }

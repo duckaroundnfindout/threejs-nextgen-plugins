@@ -25,6 +25,8 @@ export interface Demo {
   gui: GUI;
   /** Set arbitrary key/values shown in the HUD (and exposed on window.__stats for headless tests). */
   stat(key: string, value: string | number): void;
+  /** Update the message under the loading spinner (it disappears once rendering starts). */
+  loading(message: string): void;
   /** Start the render loop. `dt` in seconds. Uncapped via rAF (follows display refresh, 120Hz+). */
   start(frame: (dt: number, time: number) => void): void;
   onResize(cb: (w: number, h: number) => void): void;
@@ -52,6 +54,14 @@ export function createDemo(options: DemoOptions): Demo {
   header.innerHTML = `<a href="./">← nextgen</a><h1>${options.title}</h1>${options.subtitle ? `<p>${options.subtitle}</p>` : ''}`;
   document.body.appendChild(header);
 
+  // Loading overlay: shown until the first frames have rendered.
+  const loading = document.createElement('div');
+  loading.className = 'ng-loading';
+  loading.innerHTML = `<div class="ng-spinner"></div><h2>${options.title}</h2><p>Loading…</p>`;
+  document.body.appendChild(loading);
+  const loadingText = loading.querySelector('p') as HTMLElement;
+  let rendered = 0;
+
   const hud = document.createElement('div');
   hud.className = 'ng-hud';
   document.body.appendChild(hud);
@@ -75,6 +85,7 @@ export function createDemo(options: DemoOptions): Demo {
   return {
     renderer, scene, camera, controls, gui,
     stat(key, value) { stats[key] = value; },
+    loading(message) { loadingText.textContent = message; },
     onResize(cb) { resizeCbs.push(cb); },
     start(frame) {
       const loop = () => {
@@ -85,6 +96,7 @@ export function createDemo(options: DemoOptions): Demo {
         controls.update();
         renderer.info.reset();
         frame(dt, clock.getElapsed());
+        if (rendered < 4 && ++rendered === 4) { loading.classList.add('done'); setTimeout(() => loading.remove(), 600); }
         ms += (performance.now() - t0 - ms) * 0.1;
         frames++; acc += dt; hudTimer += dt;
         if (acc >= 0.5) { fps = frames / acc; frames = 0; acc = 0; }
