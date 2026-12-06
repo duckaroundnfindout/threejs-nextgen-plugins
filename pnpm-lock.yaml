@@ -29,6 +29,9 @@ importers:
       '@threejs-nextgen/horde':
         specifier: workspace:*
         version: link:../../packages/horde
+      '@threejs-nextgen/lens':
+        specifier: workspace:*
+        version: link:../../packages/lens
       '@threejs-nextgen/lumina':
         specifier: workspace:*
         version: link:../../packages/lumina
@@ -84,7 +87,33 @@ importers:
         specifier: ^0.187.0
         version: 0.187.0
 
+  packages/lens:
+    dependencies:
+      '@threejs-nextgen/core':
+        specifier: workspace:*
+        version: link:../core
+    devDependencies:
+      '@types/three':
+        specifier: ^0.187.0
+        version: 0.187.0
+      three:
+        specifier: ^0.187.0
+        version: 0.187.0
+
   packages/lumina:
+    dependencies:
+      '@threejs-nextgen/core':
+        specifier: workspace:*
+        version: link:../core
+    devDependencies:
+      '@types/three':
+        specifier: ^0.187.0
+        version: 0.187.0
+      three:
+        specifier: ^0.187.0
+        version: 0.187.0
+
+  packages/patina:
     dependencies:
       '@threejs-nextgen/core':
         specifier: workspace:*

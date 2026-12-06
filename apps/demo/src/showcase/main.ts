@@ -2,6 +2,7 @@ import { Color } from 'three';
 import { NextGenPipeline } from '@threejs-nextgen/core';
 import { Lumina } from '@threejs-nextgen/lumina';
 import { Atmos } from '@threejs-nextgen/atmos';
+import { Lens } from '@threejs-nextgen/lens';
 import { createDemo } from '../shared/demo';
 import { buildWorld } from './scene';
 import { createCrowd } from './crowd';
@@ -32,6 +33,8 @@ if (!flag('atmos')) for (const k of Object.keys(atmos.features) as (keyof typeof
 atmos.weather.rain = 0.3; atmos.rainSystem.opacity = 0.22; atmos.rainSystem.streak = 1 / 70;
 atmos.fog.density *= 0.45; atmos.exposureBias = -0.6;
 (window as any).atmos = atmos;
+const lens = flag('lens') ? Lens.install(pipeline, { quality: (q.get('upscale') as any) ?? 'quality' }) : null;
+if (lens) { lens.film.vignette = 0.25; (window as any).lens = lens; }
 (window as any).lumina = lumina; (window as any).pipeline = pipeline;
 if (q.get('view')) lumina.debugView = q.get('view') as any;
 
@@ -55,6 +58,10 @@ const fA = gui.addFolder('Atmos');
 for (const k of ['rain', 'wetness', 'clouds', 'fog', 'shafts', 'bloom'] as const) if (k in atmos.features) fA.add(atmos.features as any, k);
 fA.add(atmos.weather, 'rain', 0, 1).name('rain amount'); fA.add(atmos.weather, 'wetness', 0, 1).name('wetness amount'); fA.add(atmos.weather, 'puddles', 0, 1);
 fA.add(atmos, 'timeOfDay', 0, 24);
+if (lens) {
+  const fN = gui.addFolder('Lens');
+  fN.add(lens, 'enabled'); fN.add(lens.dof, 'enabled').name('depth of field'); fN.add(lens.motionBlur, 'enabled').name('motion blur');
+}
 gui.add(state, 'practicalLights').onChange(applyLights);
 fA.add(atmos, 'exposureBias', -3, 3);
 

@@ -10,6 +10,7 @@
     "@threejs-nextgen/lumina": "workspace:*",
     "@threejs-nextgen/atmos": "workspace:*",
     "@threejs-nextgen/horde": "workspace:*",
+    "@threejs-nextgen/lens": "workspace:*",
     "lil-gui": "^0.21.0",
     "three": "^0.187.0"
   },

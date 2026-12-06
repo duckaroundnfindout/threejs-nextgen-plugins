@@ -1,0 +1,13 @@
+{
+  "name": "@threejs-nextgen/lens",
+  "version": "0.1.0",
+  "description": "Temporal anti-aliasing, temporal upscaling, motion vectors and camera effects for three.js",
+  "type": "module",
+  "license": "MIT",
+  "sideEffects": false,
+  "exports": { ".": "./src/index.ts" },
+  "files": ["src"],
+  "dependencies": { "@threejs-nextgen/core": "workspace:*" },
+  "peerDependencies": { "three": ">=0.180.0" },
+  "devDependencies": { "three": "^0.187.0", "@types/three": "^0.187.0" }
+}

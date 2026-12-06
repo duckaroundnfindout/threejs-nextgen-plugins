@@ -7,6 +7,12 @@
  *
  *   * only when an enabled effect asks for it (`needsDepthPrepass`).
  *
+ * Optional temporal hooks (all off unless an effect opts in, e.g. @threejs-nextgen/lens):
+ *   - `Effect.getJitter()` offsets the camera projection by a sub-pixel amount for the whole frame
+ *     (prepass, main pass, every effect); unjittered matrices are in `ctx.*NoJitter`.
+ *   - `Effect.upscaler` makes the post chain switch from internal to output resolution after it.
+ *   - `pipeline.outputLut` applies a display-referred 3D LUT after tone mapping.
+ *
  * Effects never own the frame; they receive a {@link FrameContext} and read/write targets
  * handed to them. That is what lets Strata, Lumina, Atmos and Horde be toggled independently.
  */
@@ -14,6 +20,7 @@ import {
   BufferGeometry,
   Camera,
   Color,
+  Data3DTexture,
   DepthTexture,
   DoubleSide,
   Float32BufferAttribute,
@@ -83,15 +90,34 @@ export interface FrameContext {
   near: number;
   far: number;
   view: Matrix4;
+  /**
+   * The projection the frame was actually rasterised with. When an effect requests sub-pixel
+   * jitter (see {@link Effect.getJitter}, e.g. Lens TAA) this INCLUDES the jitter, so
+   * `invProjection` / `invViewProjection` reconstruct positions from the depth buffer exactly and
+   * `prevViewProjection` (previous frame's jittered VP) reprojects screen-space histories exactly.
+   * Without a jittering effect these are identical to the `...NoJitter` variants.
+   */
   projection: Matrix4;
   invProjection: Matrix4;
   /** camera.matrixWorld */
   invView: Matrix4;
   viewProjection: Matrix4;
   invViewProjection: Matrix4;
-  /** Previous frame's view-projection, for temporal reprojection. */
+  /** Previous frame's view-projection (jittered like `viewProjection`), for temporal reprojection. */
   prevViewProjection: Matrix4;
   cameraPosition: Vector3;
+
+  /** Sub-pixel projection jitter applied this frame, in internal-resolution pixels ((0,0) = none). */
+  jitter: Vector2;
+  /** Camera projection / view-projection without jitter (current and previous frame). */
+  projectionNoJitter: Matrix4;
+  viewProjectionNoJitter: Matrix4;
+  prevViewProjectionNoJitter: Matrix4;
+  /** Output (canvas drawing buffer) resolution. Equals width/height when renderScale is 1. */
+  outputWidth: number;
+  outputHeight: number;
+  /** Main scene pass HDR colour of this frame (before any post effect). Valid during render(). */
+  sceneColor: Texture;
 
   /**
    * Blackboard for cross-plugin data. Plugins publish well-known keys so others can consume
@@ -118,6 +144,20 @@ export interface Effect {
    * If omitted the effect is prepare-only and does not take part in the post chain.
    */
   render?(ctx: FrameContext, input: Texture, output: WebGLRenderTarget): void;
+  /**
+   * Optional: request a sub-pixel projection jitter for this frame. Called once per frame, before
+   * the depth prepass and `prepare()`, with unjittered matrices in `ctx`. Write the offset in
+   * internal-resolution pixels into `out` and return true. The first enabled effect that returns
+   * true wins. The camera's projection is restored at the end of `pipeline.render()`.
+   */
+  getJitter?(ctx: FrameContext, out: Vector2): boolean;
+  /**
+   * Optional: this effect is an upscaler. Its `render()` receives an `output` target at OUTPUT
+   * (canvas) resolution, and every later post effect runs at output resolution: for those,
+   * `ctx.width/height` (and `setSize`) describe the colour chain, while depth / G-buffer textures
+   * stay at internal resolution (sample them by uv).
+   */
+  readonly upscaler?: boolean;
   dispose(): void;
 }
 
@@ -288,6 +328,11 @@ uniform float uExposure;
 uniform int uToneMapping;
 uniform float uDither;
 uniform float uVignette;
+#ifdef USE_LUT
+uniform highp sampler3D tLut;
+uniform float uLutIntensity;
+uniform float uLutSize;
+#endif
 out vec4 fragColor;
 
 vec3 aces(vec3 x) {
@@ -338,6 +383,11 @@ void main() {
   else if (uToneMapping == 2) c = agx(c);
   else if (uToneMapping == 3) c = neutral(c);
   c = srgbOETF(clamp(c, 0.0, 1.0));
+#ifdef USE_LUT
+  // display-referred grading LUT (sRGB in, sRGB out), applied after tone mapping
+  vec3 lc = c * ((uLutSize - 1.0) / uLutSize) + 0.5 / uLutSize;
+  c = mix(c, texture(tLut, lc).rgb, uLutIntensity);
+#endif
   // triangular-ish dither kills banding in dark gradients (night scenes!)
   float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
   c += (n - 0.5) * uDither / 255.0;
@@ -445,6 +495,12 @@ export class NextGenPipeline {
   exposure: number;
   dither = 1;
   vignette = 0;
+  /**
+   * Optional display-referred 3D LUT (sRGB-encoded input -> sRGB output, e.g. a Data3DTexture
+   * loaded from a .cube), applied after tone mapping. null = off.
+   */
+  outputLut: Data3DTexture | null = null;
+  outputLutIntensity = 1;
   targetFps: number | undefined;
   minRenderScale: number;
   maxRenderScale: number;
@@ -459,6 +515,14 @@ export class NextGenPipeline {
   private sceneTarget: WebGLRenderTarget;
   private prepassTarget: WebGLRenderTarget | null = null;
   private pingPong: [WebGLRenderTarget, WebGLRenderTarget] | null = null;
+  /** Output-resolution ping-pong, only allocated once an upscaler effect runs at renderScale != 1. */
+  private pingPongOut: [WebGLRenderTarget, WebGLRenderTarget] | null = null;
+  private outWidth = 0;
+  private outHeight = 0;
+  private readonly effectSizes = new WeakMap<Effect, number>();
+  private readonly savedProjection = new Matrix4();
+  private readonly savedProjectionInverse = new Matrix4();
+  private lutOn = false;
   private readonly outputPass: FullscreenPass;
   private readonly depthMaterials: [MeshDepthMaterial, MeshDepthMaterial];
   private readonly ctx: FrameContext;
@@ -493,6 +557,9 @@ export class NextGenPipeline {
         uToneMapping: { value: 0 },
         uDither: { value: 1 },
         uVignette: { value: 0 },
+        tLut: { value: null },
+        uLutIntensity: { value: 1 },
+        uLutSize: { value: 32 },
       },
     });
     const front = new MeshDepthMaterial({ side: FrontSide });
@@ -523,19 +590,30 @@ export class NextGenPipeline {
       invViewProjection: new Matrix4(),
       prevViewProjection: new Matrix4(),
       cameraPosition: new Vector3(),
+      jitter: new Vector2(),
+      projectionNoJitter: new Matrix4(),
+      viewProjectionNoJitter: new Matrix4(),
+      prevViewProjectionNoJitter: new Matrix4(),
+      outputWidth: 1,
+      outputHeight: 1,
+      sceneColor: this.sceneTarget.texture,
       shared: this.shared,
     };
   }
 
   addEffect<T extends Effect>(effect: T): T {
     this.effects.push(effect);
-    if (this.width > 0) effect.setSize?.(this.width, this.height);
+    if (this.width > 0) {
+      effect.setSize?.(this.width, this.height);
+      this.effectSizes.set(effect, this.width * 65536 + this.height);
+    }
     return effect;
   }
 
   removeEffect(effect: Effect): void {
     const i = this.effects.indexOf(effect);
     if (i >= 0) this.effects.splice(i, 1);
+    this.effectSizes.delete(effect);
   }
 
   getEffect<T extends Effect>(name: string): T | undefined {
@@ -574,20 +652,62 @@ export class NextGenPipeline {
     ctx.time = (now - this.startTime) / 1000;
     ctx.delta = deltaMs / 1000;
     ctx.frame = this.frame;
+    ctx.outputWidth = this.outWidth;
+    ctx.outputHeight = this.outHeight;
+    ctx.sceneColor = this.sceneTarget.texture;
     ctx.near = camera.near;
     ctx.far = camera.far;
     ctx.view.copy(camera.matrixWorldInverse);
+    ctx.invView.copy(camera.matrixWorld);
+    ctx.cameraPosition.setFromMatrixPosition(camera.matrixWorld);
+    if (this.hasPrevViewProjection) {
+      ctx.prevViewProjection.copy(ctx.viewProjection);
+      ctx.prevViewProjectionNoJitter.copy(ctx.viewProjectionNoJitter);
+    }
+    ctx.projectionNoJitter.copy(camera.projectionMatrix);
+    ctx.viewProjectionNoJitter.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    // unjittered values first, so getJitter() sees a consistent context
     ctx.projection.copy(camera.projectionMatrix);
     ctx.invProjection.copy(camera.projectionMatrixInverse);
-    ctx.invView.copy(camera.matrixWorld);
-    if (this.hasPrevViewProjection) ctx.prevViewProjection.copy(ctx.viewProjection);
-    ctx.viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-    if (!this.hasPrevViewProjection) ctx.prevViewProjection.copy(ctx.viewProjection);
+    ctx.viewProjection.copy(ctx.viewProjectionNoJitter);
+
+    // sub-pixel jitter (TAA / temporal upscaling): offset the projection for this frame only
+    ctx.jitter.set(0, 0);
+    let jittered = false;
+    for (const e of this.effects) {
+      if (e.enabled && e.getJitter && e.getJitter(ctx, ctx.jitter)) {
+        jittered = ctx.jitter.x !== 0 || ctx.jitter.y !== 0;
+        break;
+      }
+    }
+    if (jittered) {
+      this.savedProjection.copy(camera.projectionMatrix);
+      this.savedProjectionInverse.copy(camera.projectionMatrixInverse);
+      const m = camera.projectionMatrix.elements;
+      const ox = (2 * ctx.jitter.x) / this.width, oy = (2 * ctx.jitter.y) / this.height;
+      if ((camera as unknown as { isOrthographicCamera?: boolean }).isOrthographicCamera) {
+        m[12] += ox;
+        m[13] += oy;
+      } else {
+        // clip.w = -z_view, so subtracting from the z column shifts NDC by +o
+        m[8] -= ox;
+        m[9] -= oy;
+      }
+      camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+      ctx.projection.copy(camera.projectionMatrix);
+      ctx.invProjection.copy(camera.projectionMatrixInverse);
+      ctx.viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    }
+    if (!this.hasPrevViewProjection) {
+      ctx.prevViewProjection.copy(ctx.viewProjection);
+      ctx.prevViewProjectionNoJitter.copy(ctx.viewProjectionNoJitter);
+    }
     this.hasPrevViewProjection = true;
     ctx.invViewProjection.copy(ctx.viewProjection).invert();
-    ctx.cameraPosition.setFromMatrixPosition(camera.matrixWorld);
 
     const active = this.effects.filter((e) => e.enabled);
+    this.resizeEffects();
+
     const prevToneMapping = renderer.toneMapping;
     const prevAutoClear = renderer.autoClear;
     renderer.toneMapping = NoToneMapping;
@@ -618,14 +738,31 @@ export class NextGenPipeline {
     let input: Texture = this.sceneTarget.texture;
     const post = active.filter((e) => e.render);
     if (post.length > 0) {
-      const pp = this.ensurePingPong();
+      let pp = this.ensurePingPong();
       let i = 0;
+      let upscaled = false;
       for (const e of post) {
+        if (e.upscaler && !upscaled) {
+          upscaled = true;
+          // the upscaler and everything after it write output-resolution targets
+          if (this.outWidth !== this.width || this.outHeight !== this.height) {
+            pp = this.ensurePingPongOut();
+            i = 0;
+          }
+          e.render!(ctx, input, pp[i]);
+          input = pp[i].texture;
+          i = 1 - i;
+          ctx.width = this.outWidth;
+          ctx.height = this.outHeight;
+          continue;
+        }
         const out = pp[i];
         e.render!(ctx, input, out);
         input = out.texture;
         i = 1 - i;
       }
+      ctx.width = this.width;
+      ctx.height = this.height;
     }
 
     // 5. output
@@ -635,8 +772,24 @@ export class NextGenPipeline {
     u.uToneMapping.value = TONEMAP_ID[this.toneMapping];
     u.uDither.value = this.dither;
     u.uVignette.value = this.vignette;
+    const lutOn = this.outputLut !== null;
+    if (lutOn !== this.lutOn) {
+      this.lutOn = lutOn;
+      if (lutOn) this.outputPass.material.defines.USE_LUT = '';
+      else delete this.outputPass.material.defines.USE_LUT;
+      this.outputPass.material.needsUpdate = true;
+    }
+    if (this.outputLut) {
+      u.tLut.value = this.outputLut;
+      u.uLutIntensity.value = this.outputLutIntensity;
+      u.uLutSize.value = this.outputLut.image.width;
+    }
     this.outputPass.render(renderer, null);
 
+    if (jittered) {
+      camera.projectionMatrix.copy(this.savedProjection);
+      camera.projectionMatrixInverse.copy(this.savedProjectionInverse);
+    }
     renderer.toneMapping = prevToneMapping;
     renderer.autoClear = prevAutoClear;
     renderer.setRenderTarget(null);
@@ -648,6 +801,7 @@ export class NextGenPipeline {
     this.sceneTarget.dispose();
     this.prepassTarget?.dispose();
     this.pingPong?.forEach((t) => t.dispose());
+    this.pingPongOut?.forEach((t) => t.dispose());
     this.outputPass.dispose();
     this.depthMaterials.forEach((m) => m.dispose());
   }
@@ -679,24 +833,37 @@ export class NextGenPipeline {
     return target;
   }
 
+  private makeColorTarget(w: number, h: number): WebGLRenderTarget {
+    return new WebGLRenderTarget(w, h, {
+      type: HalfFloatType,
+      format: RGBAFormat,
+      minFilter: LinearFilter,
+      magFilter: LinearFilter,
+      depthBuffer: false,
+      generateMipmaps: false,
+    });
+  }
+
   private ensurePingPong(): [WebGLRenderTarget, WebGLRenderTarget] {
-    if (!this.pingPong) {
-      const make = () =>
-        new WebGLRenderTarget(this.width, this.height, {
-          type: HalfFloatType,
-          format: RGBAFormat,
-          minFilter: LinearFilter,
-          magFilter: LinearFilter,
-          depthBuffer: false,
-          generateMipmaps: false,
-        });
-      this.pingPong = [make(), make()];
-    }
+    if (!this.pingPong) this.pingPong = [this.makeColorTarget(this.width, this.height), this.makeColorTarget(this.width, this.height)];
     return this.pingPong;
+  }
+
+  private ensurePingPongOut(): [WebGLRenderTarget, WebGLRenderTarget] {
+    if (!this.pingPongOut) {
+      this.pingPongOut = [this.makeColorTarget(this.outWidth, this.outHeight), this.makeColorTarget(this.outWidth, this.outHeight)];
+    }
+    return this.pingPongOut;
   }
 
   private syncSize(): void {
     this.renderer.getDrawingBufferSize(this.size);
+    const ow = Math.max(1, this.size.x), oh = Math.max(1, this.size.y);
+    if (ow !== this.outWidth || oh !== this.outHeight) {
+      this.outWidth = ow;
+      this.outHeight = oh;
+      this.pingPongOut?.forEach((t) => t.setSize(ow, oh));
+    }
     const w = Math.max(1, Math.round(this.size.x * this.renderScale));
     const h = Math.max(1, Math.round(this.size.y * this.renderScale));
     if (w === this.width && h === this.height) return;
@@ -705,7 +872,26 @@ export class NextGenPipeline {
     this.sceneTarget.setSize(w, h);
     this.prepassTarget?.setSize(w, h);
     this.pingPong?.forEach((t) => t.setSize(w, h));
-    for (const e of this.effects) e.setSize?.(w, h);
+  }
+
+  /**
+   * Effects get `setSize` with the resolution of the colour chain they see: internal resolution,
+   * or output resolution for post effects that come after an enabled upscaler. Only called when
+   * that size actually changes for the effect.
+   */
+  private resizeEffects(): void {
+    let after = false;
+    for (const e of this.effects) {
+      const post = !!e.render;
+      const w = after && post ? this.outWidth : this.width;
+      const h = after && post ? this.outHeight : this.height;
+      const key = w * 65536 + h;
+      if (this.effectSizes.get(e) !== key) {
+        this.effectSizes.set(e, key);
+        e.setSize?.(w, h);
+      }
+      if (e.enabled && post && e.upscaler) after = true;
+    }
   }
 
   private adaptResolution(): void {
