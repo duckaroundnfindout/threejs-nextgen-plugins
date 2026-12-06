@@ -9,9 +9,11 @@ are written in TypeScript, and do their heavy CPU work in Rust compiled to WebAs
 | plugin | what it does | measured (RTX 4090, 1080p unless noted) |
 |---|---|---|
 | [**Strata**](packages/strata) | Virtualized micro-polygon geometry. Meshes are built into a cluster DAG; a crack-free cut is selected per frame in WASM and drawn through multi-draw. | 1.60 billion source triangles drawn as 6–8 M, 4.2–5.6 ms per frame including shadows |
-| [**Lumina**](packages/lumina) | Global illumination, ambient occlusion, soft shadows and reflections from a WASM-built voxel distance field plus screen-space tracing. | 0.7 ms (low) to 3.2 ms (ultra) of GPU time |
+| [**Lumina**](packages/lumina) | Global illumination, ambient occlusion, soft shadows and reflections from a WASM-built voxel distance field plus screen-space tracing. | about 2.7 ms on the high tier with 131 shadowed local lights |
 | [**Atmos**](packages/atmos) | Physically based sky, volumetric clouds, fog, rain, wet surfaces with puddles, time of day, bloom. | about 0.2 ms per frame with everything on |
 | [**Horde**](packages/horde) | Crowds: instanced GPU skinning from baked animation textures, with steering, avoidance, culling and LOD in WASM. | 50,000 animated agents; simulation + culling about 3.5 ms per frame at 120 Hz |
+| [**Lens**](packages/lens) | Temporal anti-aliasing, temporal upscaling from a lower internal resolution, depth of field, motion blur, colour grading. | upscale 0.1–0.15 ms; with Lumina + Atmos, rendering at 50 % cut the frame from about 3 ms to about 1.6 ms |
+| [**Patina**](packages/patina) | Procedural weathered PBR surfaces baked in WASM (asphalt, concrete, brick, metal and more), mapped without UVs or visible tiling, plus decals and car paint. | about 0.1 ms extra for a full-screen surface |
 | [**core**](packages/core) | The shared pipeline the plugins plug into: HDR scene pass with a thin G-buffer, effect chain, dynamic resolution, tone mapping. | |
 
 Each plugin works on its own and has an on/off switch, so you can adopt one without the others.
@@ -25,12 +27,17 @@ import { NextGenPipeline } from '@threejs-nextgen/core';
 import { Lumina } from '@threejs-nextgen/lumina';
 import { Atmos } from '@threejs-nextgen/atmos';
 import { Strata } from '@threejs-nextgen/strata';
+import { Lens } from '@threejs-nextgen/lens';
+import { Patina } from '@threejs-nextgen/patina';
 
 const pipeline = new NextGenPipeline(renderer, { toneMapping: 'agx', targetFps: 120 });
 
 const lumina = await Lumina.create(pipeline, { quality: 'high' });
 const atmos = await Atmos.create(pipeline, scene, { preset: 'rainyNight' });
 lumina.sun = atmos.sunLight;
+const lens = Lens.install(pipeline, { quality: 'quality' });   // TAA + upscaling
+const patina = pipeline.addEffect(new Patina());
+ground.material = patina.surface('asphalt', { projection: 'top', wear: 0.7 });
 
 const strata = await Strata.create();
 await strata.virtualize(gltf.scene);       // dense meshes become virtualized in place
@@ -57,11 +64,13 @@ pnpm dev            # open the printed URL
 | `lumina.html` | GI, AO, shadows and reflections with debug views |
 | `atmos.html` | time of day, weather presets, clouds, rain and puddles |
 | `horde.html` | up to 50,000 animated agents |
+| `lens.html` | native vs TAA vs upscaled-from-50 %, with a zoom loupe |
+| `patina.html` | a street-corner material gallery with a wear slider and decals |
 
 | | |
 |---|---|
 | ![Strata](docs/media/strata.png) | ![Lumina](docs/media/lumina.png) |
-| ![Horde](docs/media/horde.png) | ![Cars](docs/media/cars/hatch_night.png) |
+| ![Horde](docs/media/horde.png) | ![Patina](docs/media/patina.png) |
 
 ## How it fits together
 
@@ -73,7 +82,7 @@ pnpm dev            # open the printed URL
   values between plugins, so Atmos can drive Lumina's lighting without either importing the other.
 - **WASM is the compute shader.** WebGL2 has no compute, so distance fields, cluster-cut
   selection, crowd simulation and noise baking run in Rust/WASM, in workers where possible.
-  The modules are raw `wasm32-unknown-unknown` with no bindgen layer, and each is under 100 KiB.
+  The modules are raw `wasm32-unknown-unknown` with no bindgen layer, and are small (the largest, Patina, is about 263 KiB).
 
 ## Limitations
 
@@ -82,9 +91,10 @@ These are stated in more detail in each package README.
 - WebGL2 only for now; there is no WebGPU path.
 - Strata has no occlusion culling, streaming or skinned-mesh support, and its cut selection runs
   on the main thread.
-- Lumina bounces light from the sun or moon, emissive surfaces and the sky. Point and spot lights
-  light the scene directly but do not bounce. Off-screen reflections fall back to the coarse voxel
-  scene.
+- Lumina supports up to 256 local lights per frame; objects thinner than a voxel cast no shadow
+  from them, and light shadows and reflections ghost briefly under fast motion.
+- Lens has camera-only motion vectors for Horde crowds and skinned meshes, so those can smear.
+- Patina's glass has no refraction, and its grass and gravel look weak at grazing angles.
 - Atmos has a single cloud layer, and its light shafts are screen-space.
 - Performance figures were taken in headless Chrome on one desktop GPU. Mobile and integrated
   GPUs have not been tested.

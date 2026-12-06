@@ -110,15 +110,15 @@ export function buildDetails(scene: Scene, ctx: DetailContext): void {
     return solid(g, mat, x, y, z);
   };
 
-  const brick = brickMaterial();
-  const concrete = new MeshStandardMaterial({ color: 0x8a8a8c, roughness: 0.85 });
-  const paleConcrete = new MeshStandardMaterial({ color: 0xa6a6a4, roughness: 0.8 });
+  const brick = brickMaterial(); brick.name = 'brick';
+  const concrete = new MeshStandardMaterial({ name: 'concrete', color: 0x8a8a8c, roughness: 0.85 });
+  const paleConcrete = new MeshStandardMaterial({ name: 'kerb', color: 0xa6a6a4, roughness: 0.8 });
   const darkMetal = new MeshStandardMaterial({ color: 0x17181b, roughness: 0.42, metalness: 0.85 });
   const alu = new MeshStandardMaterial({ color: 0x9da2a8, roughness: 0.32, metalness: 0.9 });
   const galv = new MeshStandardMaterial({ color: 0x777c82, roughness: 0.5, metalness: 0.8 });
   const yellow = new MeshStandardMaterial({ color: 0xd9a514, roughness: 0.55 });
   const rubber = new MeshStandardMaterial({ color: 0x0c0c0d, roughness: 0.85 });
-  const plaster = new MeshStandardMaterial({ color: 0xcfcbc2, roughness: 0.9 });
+  const plaster = new MeshStandardMaterial({ name: 'plaster', color: 0xcfcbc2, roughness: 0.9 });
   const tile = new MeshStandardMaterial({ color: 0xb9b6ae, roughness: 0.25 });
   const glass = new MeshPhysicalMaterial({ color: 0x9fb4c4, roughness: 0.03, metalness: 0, transparent: true, opacity: 0.16, envMapIntensity: 1.5, side: DoubleSide });
   glass.userData.atmosNoWet = true;

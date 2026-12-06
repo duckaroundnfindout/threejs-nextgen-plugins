@@ -3,6 +3,7 @@ import { NextGenPipeline } from '@threejs-nextgen/core';
 import { Lumina } from '@threejs-nextgen/lumina';
 import { Atmos } from '@threejs-nextgen/atmos';
 import { Lens } from '@threejs-nextgen/lens';
+import { Patina } from '@threejs-nextgen/patina';
 import { createDemo } from '../shared/demo';
 import { buildWorld } from './scene';
 import { createCrowd } from './crowd';
@@ -30,7 +31,7 @@ lumina.enabled = flag('lumina');
 const atmos = await Atmos.create(pipeline, scene, { quality: (q.get('quality') as any) ?? 'high', preset: (q.get('preset') as any) ?? 'rainyNight' });
 lumina.sun = atmos.sunLight;
 if (!flag('atmos')) for (const k of Object.keys(atmos.features) as (keyof typeof atmos.features)[]) if (k !== 'sky' && k !== 'environment' && k !== 'moon' && k !== 'stars') (atmos.features as any)[k] = false;
-atmos.weather.rain = 0.3; atmos.rainSystem.opacity = 0.22; atmos.rainSystem.streak = 1 / 70;
+atmos.weather.rain = 0.3; atmos.rainSystem.opacity = 0.14; atmos.rainSystem.streak = 1 / 110;
 atmos.fog.density *= 0.45; atmos.exposureBias = -0.6;
 (window as any).atmos = atmos;
 const lens = flag('lens') ? Lens.install(pipeline, { quality: (q.get('upscale') as any) ?? 'quality' }) : null;
@@ -41,6 +42,35 @@ if (q.get('view')) lumina.debugView = q.get('view') as any;
 const state = { practicalLights: !lumina.enabled || flag('practical', true) };
 const applyLights = () => { for (const l of world.practicalLights) l.visible = state.practicalLights; };
 applyLights();
+
+// Patina: procedural weathered surfaces, road-marking decals and car shaders
+if (flag('patina')) {
+  const patina = pipeline.addEffect(new Patina());
+  (window as any).patina = patina;
+  const kinds: Record<string, [string, any]> = {
+    lot: ['asphalt', { projection: 'top', wear: 0.65 }], asphalt: ['asphalt', { projection: 'top', wear: 0.8 }],
+    brick: ['brick', { wear: 0.55 }], concrete: ['concrete', { wear: 0.6 }], kerb: ['kerb', { wear: 0.5 }], plaster: ['plaster', { wear: 0.4 }],
+  };
+  const made = new Map<string, any>();
+  scene.traverse((o: any) => {
+    const k = o.isMesh && !Array.isArray(o.material) ? kinds[o.material.name] : undefined;
+    if (!k) return;
+    if (!made.has(o.material.name)) made.set(o.material.name, patina.surface(k[0] as any, k[1]));
+    o.material = made.get(o.material.name);
+  });
+  const line = (x: number, z: number, len: number, w: number, rot = 0, color = '#d4d2c6') => patina.decals.add({ type: 'line', position: [x, 0, z], size: [len, w], rotation: rot, color });
+  for (let i = -5; i <= 5; i++) { line(i * 3.2 - 1.6, 6, 5.6, 0.12, Math.PI / 2); line(i * 3.2 - 1.6, 17, 5.6, 0.12, Math.PI / 2); }
+  line(0, 3.2, 35.2, 0.12); line(0, 19.8, 35.2, 0.12);
+  line(0, -1.4, 22, 0.16, 0, '#d6aa28'); line(0, 0.6, 22, 0.16, 0, '#d6aa28');
+  for (const [x, z, s] of [[-3, 13, 1.6], [7, 9.5, 1.2], [-9, 20.5, 1.4], [2, 22, 1.1]] as const) patina.decals.add({ type: 'oil', position: [x, 0, z], size: s });
+  for (const [x, z] of [[-14, 12], [14, 12]] as const) patina.decals.add({ type: 'drain', position: [x, 0, z], size: 0.8 });
+  patina.decals.add({ type: 'manhole', position: [5, 0, 14.5], size: 0.9 });
+  for (const [x, z, r] of [[-5, 12, 0.3], [3, 16, -0.2], [9, 12.5, 0.9]] as const) patina.decals.add({ type: 'crack', position: [x, 0, z], size: [4, 1.2], rotation: r });
+  for (const car of world.cars) patina.upgrade(car.root, {
+    CarPaint: { kind: 'carPaint', color: '#' + car.paint.color.getHexString(), flakes: 0.6, orangePeel: 0.4 },
+    CarRubber: 'rubber', CarRim: 'brushed', CarChrome: 'chrome', CarTrim: 'trim',
+  });
+}
 
 const crowdState = { count: Number(q.get('crowd') ?? 36) };
 const meet = await createCrowd(scene, renderer, world, crowdState.count);

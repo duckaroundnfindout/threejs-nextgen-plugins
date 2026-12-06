@@ -144,15 +144,15 @@ export async function buildWorld(scene: Scene, onProgress?: (msg: string) => voi
 
   // ---- ground ---------------------------------------------------------------------------------
   const { map, rough } = asphaltTexture();
-  const groundMat = new MeshStandardMaterial({ map, roughnessMap: rough, roughness: 0.92, metalness: 0 });
+  const groundMat = new MeshStandardMaterial({ name: 'lot', map, roughnessMap: rough, roughness: 0.92, metalness: 0 });
   const ground = new Mesh(new PlaneGeometry(48, 48), groundMat);
   ground.rotation.x = -Math.PI / 2; ground.position.set(0, 0, 0); ground.receiveShadow = true; scene.add(ground);
   // surrounding apron (plain, tiled)
   const apronTex = map.clone(); apronTex.wrapS = apronTex.wrapT = RepeatWrapping; apronTex.repeat.set(5, 5); apronTex.needsUpdate = true;
-  const apron = new Mesh(new PlaneGeometry(400, 400), new MeshStandardMaterial({ color: 0x2c2c30, roughness: 0.95 }));
+  const apron = new Mesh(new PlaneGeometry(400, 400), new MeshStandardMaterial({ name: 'asphalt', color: 0x2c2c30, roughness: 0.95 }));
   apron.rotation.x = -Math.PI / 2; apron.position.y = -0.02; apron.receiveShadow = true; scene.add(apron);
 
-  const concrete = new MeshStandardMaterial({ color: 0x8b8b8e, roughness: 0.82 });
+  const concrete = new MeshStandardMaterial({ name: 'concrete', color: 0x8b8b8e, roughness: 0.82 });
   const darkMetal = new MeshStandardMaterial({ color: 0x18191c, roughness: 0.45, metalness: 0.8 });
   const whitePanel = new MeshStandardMaterial({ color: 0xd9dadc, roughness: 0.5, metalness: 0.1 });
   const brick = new MeshStandardMaterial({ color: 0x4a2f28, roughness: 0.9 });
