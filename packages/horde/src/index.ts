@@ -9,7 +9,7 @@
  *  - Automatic LODs via a seam/skin-aware quadric simplifier.
  *  - `HordeInstances`: the same culling/LOD path for static props & foliage (with wind).
  */
-export { Horde, HORDE_TIERS, type HordeOptions, type HordeStats, type UpdateOptions } from './horde';
+export { Horde, HORDE_TIERS, type HordeTierSettings, type HordeOptions, type HordeStats, type UpdateOptions } from './horde';
 export { HordeArchetype, type ArchetypeOptions, type ActionOptions, type LocomotionOptions, type ArchetypePart, type ArchetypeStats } from './archetype';
 export {
   HordeCrowd,

@@ -1,8 +1,14 @@
 /**
  * Runtime impostors: each species is rendered once at startup from G×G directions on a
  * hemi-octahedral grid (Ryan Brucks' octahedral impostors, upper hemisphere only) into two
- * array render targets (albedo+alpha, object-space normal). Far instances are single camera-facing
- * quads that pick (or bilinearly blend) the frames nearest to the view direction.
+ * array render targets:
+ *   albedo: rgb albedo (crown AO baked in), a = depth along the frame's view axis (0..1 over ±R)
+ *   normal: rgb object-space normal, a = coverage
+ * Far instances are camera-facing quads (as wide as the crown, not the bounding sphere) that
+ * bilinearly blend the four frames nearest to the view direction. The depth channel moves the
+ * shaded point back into the crown, so shadow lookups and the sun's back-light happen where the
+ * foliage actually is (a lit "volume", not a flat card). Instances crossfade with the mesh LOD
+ * (screen-space dither, resolved by TAA) and sway with the shared wind.
  */
 import {
   Color,
@@ -24,13 +30,17 @@ import {
   type Texture,
   type WebGLRenderer,
 } from 'three';
-import type { BuiltSpecies } from './species';
+import { BARK_V, type BuiltSpecies } from './species';
 import { patchMaterial, type SharedUniforms } from './shared';
 
 const CAPTURE_VERT = /* glsl */ `
+uniform vec3 uCenter;
+uniform vec3 uDir;
+uniform float uR;
 varying vec2 vUv;
 varying vec3 vCol;
 varying vec3 vN;
+varying float vDepth;
 void main() {
   vUv = uv;
 #ifdef USE_COLOR
@@ -39,6 +49,7 @@ void main() {
   vCol = vec3(1.0);
 #endif
   vN = normalize(normal);
+  vDepth = dot(position - uCenter, uDir) / uR;
   gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
 }`;
 
@@ -50,21 +61,29 @@ uniform float mode;
 varying vec2 vUv;
 varying vec3 vCol;
 varying vec3 vN;
+varying float vDepth;
 void main() {
-  vec4 t = useMap > 0.5 ? texture2D(map, vUv) : vec4(1.0);
-  if (t.a < 0.5) discard;
-  if (mode < 0.5) gl_FragColor = vec4(t.rgb * vCol * tint, 1.0);
-  else {
-    vec3 n = normalize(vN) * (gl_FrontFacing ? 1.0 : 1.0);
-    gl_FragColor = vec4(n * 0.5 + 0.5, 1.0);
+  vec4 t = vec4(1.0);
+  if (useMap > 0.5) {
+    vec2 muv = vUv;
+    if (muv.y >= 1.0) muv.y = ${BARK_V.toFixed(4)} + 0.01 + fract(muv.y) * ${(0.98 - BARK_V).toFixed(4)};
+    t = texture2D(map, muv);
   }
+  if (t.a < 0.4) discard;
+  if (mode < 0.5) gl_FragColor = vec4(t.rgb * vCol * tint, clamp(vDepth * 0.5 + 0.5, 0.0, 1.0));
+  else gl_FragColor = vec4(normalize(vN) * 0.5 + 0.5, 1.0);
 }`;
 
 export const IMPOSTOR_GLSL = /* glsl */ `
 uniform highp sampler2DArray vdImpAlb;
 uniform highp sampler2DArray vdImpNrm;
 uniform vec4 vdImp;          // frames per side, blend, 0, 0
-uniform vec4 vdImpSp[8];     // per layer: centre y, radius, 0, 0
+uniform vec4 vdImpSp[8];     // per layer: centre y, radius, half width / radius, sway
+uniform vec3 vdImpTintA[8];
+uniform vec3 vdImpTintB[8];
+uniform float vdImpTr[8];    // per layer: foliage translucency
+uniform vec4 vdLod;          // terrain CDLOD: patch quads, morph start, range0, 0
+uniform vec4 vdFade;         // in start, in end, out start, out end (camera distance to the base)
 vec2 vdHemiOct(vec3 d) {
   d.y = max(d.y, 0.0);
   vec2 q = d.xz / (abs(d.x) + d.y + abs(d.z));
@@ -74,19 +93,35 @@ vec2 vdHemiOct(vec3 d) {
 
 const IMP_VERT_PARS = /* glsl */ `
 attribute vec4 vdI0;   // x, y, z, scale
-attribute vec4 vdI1;   // rotY, layer, tint, 0
+attribute vec4 vdI1;   // rotY, nx, nz, layer + rand
 varying vec3 vdIuv;    // cell uv, layer
 varying vec4 vdIf;     // frame base xy, frac xy
 varying vec3 vdWp;
+varying vec3 vdIv;     // world: towards the camera
+varying float vdIR;
 varying float vdAbove;
-varying float vdTint;
+varying vec3 vdTintV;
 varying float vdRot;
+varying float vdFadeIn;
+varying float vdFadeOut;
+varying float vdTr;
 vec3 vdPos; vec3 vdNrm;
 void vdCompute() {
-  int layer = int(vdI1.y + 0.5);
+  int layer = int(floor(vdI1.w));
+  float rnd = fract(vdI1.w) / 0.98;
   vec4 sp = vdImpSp[layer];
   float sc = vdI0.w;
-  vec3 C = vdI0.xyz + vec3(0.0, sp.x * sc, 0.0);
+  vec3 B0 = vdI0.xyz;
+  if (!isOrthographic && vdLod.z > 0.0) {
+    // stand on the terrain as CDLOD draws it here (coarse levels flatten ridges: no floating trees)
+    float dB = distance(cameraPosition, B0);
+    float L = max(0.0, ceil(log2(max(dB, 1.0) / vdLod.z)));
+    float rg = vdLod.z * exp2(L);
+    float km = clamp((dB - rg * vdLod.y) / (rg * (1.0 - vdLod.y)), 0.0, 1.0);
+    int li = int(L);
+    if (li > 0) B0.y += mix(vdHeightLvl(B0.xz, li), vdHeightLvl(B0.xz, li + 1), km) - vdHeightLvl(B0.xz, 0);
+  }
+  vec3 C = B0 + vec3(0.0, sp.x * sc, 0.0);
   float R = sp.y * sc;
   vec3 v = isOrthographic ? normalize((inverse(viewMatrix) * vec4(0.0, 0.0, 1.0, 0.0)).xyz) : normalize(cameraPosition - C);
   float c = cos(vdI1.x), s = sin(vdI1.x);
@@ -101,15 +136,26 @@ void vdCompute() {
   if (vdImp.y < 0.5) { base = floor(f + 0.5); fr = vec2(0.0); }
   vec3 right = abs(v.y) > 0.999 ? vec3(1.0, 0.0, 0.0) : normalize(cross(vec3(0.0, 1.0, 0.0), v));
   vec3 up = cross(v, right);
-  vec2 corner = position.xy;
+  // quad only as wide as the crown (less overdraw than the bounding square)
+  vec2 corner = position.xy * vec2(sp.z, 1.0);
   vdPos = C + (right * corner.x + up * corner.y) * R;
+  // sway: shear the top of the quad with the shared wind field
+  vec2 w = vdWindAt(vdI0.xz, fract(vdI0.x * 0.137 + vdI0.z * 0.071));
+  float hk = clamp((vdPos.y - B0.y) / max(2.0 * sp.x * sc, 1.0), 0.0, 1.0);
+  vdPos.xz += w * hk * hk * sp.x * 2.0 * sc * 0.035 * sp.w;
   vdNrm = v;
   vdIuv = vec3(corner * 0.5 + 0.5, float(layer));
   vdIf = vec4(base, fr);
   vdWp = vdPos;
-  vdAbove = vdPos.y - vdI0.y;
-  vdTint = vdI1.z;
+  vdIv = v;
+  vdIR = R;
+  vdAbove = vdPos.y - B0.y;
+  vdTr = vdImpTr[layer];
+  vdTintV = mix(vdImpTintA[layer], vdImpTintB[layer], rnd) * (0.9 + 0.2 * fract(rnd * 7.31));
   vdRot = vdI1.x;
+  float d = distance(cameraPosition, vdI0.xyz);
+  vdFadeIn = 1.0 - smoothstep(vdFade.x, vdFade.y, d);
+  vdFadeOut = 1.0 - smoothstep(vdFade.z, vdFade.w, d);
 }
 `;
 
@@ -117,10 +163,16 @@ const IMP_FRAG_PARS = /* glsl */ `
 varying vec3 vdIuv;
 varying vec4 vdIf;
 varying vec3 vdWp;
+varying vec3 vdIv;
+varying float vdIR;
 varying float vdAbove;
-varying float vdTint;
+varying vec3 vdTintV;
 varying float vdRot;
+varying float vdFadeIn;
+varying float vdFadeOut;
+varying float vdTr;
 vec3 vdImpN;
+vec3 vdImpWp;
 void vdImpSample(out vec4 alb, out vec4 nrm) {
   float G = vdImp.x;
   vec2 cell = clamp(vdIuv.xy, 0.002, 0.998);
@@ -134,21 +186,50 @@ void vdImpSample(out vec4 alb, out vec4 nrm) {
     alb += texture(vdImpAlb, uvw) * w;
     nrm += texture(vdImpNrm, uvw) * w;
   }
+  // coverage-preserving alpha: mips average thin foliage away, scale it back up with the mip level
+  vec2 ts = vec2(textureSize(vdImpNrm, 0).xy) / G;
+  vec2 gx = dFdx(vdIuv.xy) * ts, gy = dFdy(vdIuv.xy) * ts;
+  float mip = 0.5 * log2(max(max(dot(gx, gx), dot(gy, gy)), 1e-8));
+  nrm.a *= 1.0 + max(mip, 0.0) * 0.3;
+}
+void vdImpDither() {
+  float xi = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))) + vdFrameJitter);
+  if (xi < vdFadeIn || xi >= vdFadeOut) discard;
 }
 `;
 
 export class ImpostorAtlas {
-  readonly albedo: WebGLArrayRenderTarget;
-  readonly normal: WebGLArrayRenderTarget;
-  readonly frames: number;
+  albedo: WebGLArrayRenderTarget | null = null;
+  normal: WebGLArrayRenderTarget | null = null;
+  frames = 8;
+  res = 128;
+  /** shared by the impostor materials; values are swapped on a rebake */
   readonly uniforms: Record<string, IUniform>;
   bakeMs = 0;
 
-  constructor(readonly res: number, frames: number, readonly layers: number, blend: boolean) {
+  constructor() {
+    this.uniforms = {
+      vdImpAlb: { value: null as Texture | null },
+      vdImpNrm: { value: null as Texture | null },
+      vdImp: { value: new Vector4(8, 1, 0, 0) },
+      vdImpSp: { value: Array.from({ length: 8 }, () => new Vector4()) },
+      vdImpTintA: { value: Array.from({ length: 8 }, () => new Color(1, 1, 1)) },
+      vdImpTintB: { value: Array.from({ length: 8 }, () => new Color(1, 1, 1)) },
+      vdImpTr: { value: new Array(8).fill(1) },
+      vdLod: { value: new Vector4() },
+      vdFade: { value: new Vector4(-2, -1, 1e8, 1e9) },
+    };
+  }
+
+  /** (Re)allocate the arrays. Keeps the uniforms object, so materials pick up the new textures. */
+  allocate(res: number, frames: number, layers: number, blend: boolean): void {
+    this.albedo?.dispose();
+    this.normal?.dispose();
+    this.res = res;
     this.frames = frames;
     const W = res * frames;
     const mk = (srgb: boolean) => {
-      const t = new WebGLArrayRenderTarget(W, W, layers, { depthBuffer: true, generateMipmaps: true, minFilter: LinearMipmapLinearFilter, magFilter: LinearFilter });
+      const t = new WebGLArrayRenderTarget(W, W, Math.max(1, layers), { depthBuffer: true, generateMipmaps: true, minFilter: LinearMipmapLinearFilter, magFilter: LinearFilter });
       t.texture.colorSpace = srgb ? SRGBColorSpace : NoColorSpace;
       t.texture.generateMipmaps = true;
       t.texture.minFilter = LinearMipmapLinearFilter;
@@ -156,32 +237,38 @@ export class ImpostorAtlas {
     };
     this.albedo = mk(true);
     this.normal = mk(false);
-    this.uniforms = {
-      vdImpAlb: { value: this.albedo.texture as Texture },
-      vdImpNrm: { value: this.normal.texture as Texture },
-      vdImp: { value: new Vector4(frames, blend ? 1 : 0, 0, 0) },
-      vdImpSp: { value: Array.from({ length: 8 }, () => new Vector4()) },
-    };
+    this.uniforms.vdImpAlb.value = this.albedo.texture;
+    this.uniforms.vdImpNrm.value = this.normal.texture;
+    (this.uniforms.vdImp.value as Vector4).set(frames, blend ? 1 : 0, 0, 0);
+    this.bakeMs = 0;
   }
 
-  /** Render species `layer` into the atlas. `material` supplies map + tint. */
-  bake(renderer: WebGLRenderer, layer: number, sp: BuiltSpecies, map: Texture | null, tint: Color, clear: Color): void {
+  /** Render species `layer` into the atlas. */
+  bake(renderer: WebGLRenderer, layer: number, sp: BuiltSpecies, map: Texture | null, clear: Color, sway: number, tints: [Color, Color], translucency: number): void {
+    if (!this.albedo || !this.normal) return;
     const t0 = performance.now();
     const G = this.frames, res = this.res;
-    (this.uniforms.vdImpSp.value as Vector4[])[layer].set(sp.centerY, sp.radius, 0, 0);
+    (this.uniforms.vdImpSp.value as Vector4[])[layer].set(sp.centerY, sp.radius, sp.radiusXZ / sp.radius, sway);
+    (this.uniforms.vdImpTintA.value as Color[])[layer].copy(tints[0]);
+    (this.uniforms.vdImpTintB.value as Color[])[layer].copy(tints[1]);
+    (this.uniforms.vdImpTr.value as number[])[layer] = translucency;
+    const R = sp.radius;
+    const center = new Vector3(0, sp.centerY, 0);
+    const dirU = new Vector3();
     const mat = new ShaderMaterial({
       vertexShader: CAPTURE_VERT,
       fragmentShader: CAPTURE_FRAG,
-      uniforms: { map: { value: map }, tint: { value: tint }, useMap: { value: map ? 1 : 0 }, mode: { value: 0 } },
+      uniforms: {
+        map: { value: map }, tint: { value: new Color(1, 1, 1) }, useMap: { value: map ? 1 : 0 }, mode: { value: 0 },
+        uCenter: { value: center }, uDir: { value: dirU }, uR: { value: R },
+      },
       vertexColors: true,
       side: DoubleSide,
     });
     const scene = new Scene();
     const mesh = new Mesh(sp.lod0, mat);
     scene.add(mesh);
-    const R = sp.radius;
     const cam = new OrthographicCamera(-R, R, R, -R, 0.01, R * 4);
-    const center = new Vector3(0, sp.centerY, 0);
     const d = new Vector3(), right = new Vector3(), up = new Vector3(), Y = new Vector3(0, 1, 0);
     const prevTarget = renderer.getRenderTarget();
     const prevAuto = renderer.autoClear;
@@ -194,7 +281,8 @@ export class ImpostorAtlas {
       renderer.setRenderTarget(rt, layer);
       rt.scissorTest = false;
       rt.viewport.set(0, 0, res * G, res * G);
-      if (mode === 0) renderer.setClearColor(clear, 0);
+      // albedo alpha is depth: clear to the middle so mips at the silhouette stay neutral
+      if (mode === 0) renderer.setClearColor(clear, 0.5);
       else renderer.setClearColor(new Color(0.5, 1, 0.5), 0);
       renderer.clear(true, true, false);
       renderer.autoClear = false;
@@ -211,6 +299,7 @@ export class ImpostorAtlas {
           cam.up.copy(up);
           cam.lookAt(center);
           cam.updateMatrixWorld();
+          dirU.copy(d);
           rt.viewport.set(i * res, j * res, res, res);
           rt.scissor.set(i * res, j * res, res, res);
           renderer.setRenderTarget(rt, layer);
@@ -228,12 +317,12 @@ export class ImpostorAtlas {
     this.bakeMs += performance.now() - t0;
   }
 
-  material(shared: SharedUniforms): MeshStandardMaterial {
-    const m = new MeshStandardMaterial({ color: 0xffffff, roughness: 0.85, metalness: 0 });
+  material(shared: SharedUniforms, uniforms: Record<string, IUniform>): MeshStandardMaterial {
+    const m = new MeshStandardMaterial({ color: 0xffffff, roughness: 0.82, metalness: 0 });
     m.name = 'verdant:impostor';
     patchMaterial(m, shared, {
       key: 'impostor',
-      uniforms: this.uniforms,
+      uniforms,
       vertexPars: IMPOSTOR_GLSL + IMP_VERT_PARS,
       fragmentPars: IMPOSTOR_GLSL + IMP_FRAG_PARS,
       vertex: [
@@ -242,37 +331,46 @@ export class ImpostorAtlas {
       ],
       fragment: [
         ['#include <map_fragment>', `#include <map_fragment>
+  vdImpDither();
   vec4 vdA, vdN;
   vdImpSample(vdA, vdN);
-  if (vdA.a < 0.5) discard;
-  diffuseColor.rgb = vdA.rgb * mix(vec3(0.82, 0.95, 0.8), vec3(1.12, 1.04, 0.88), vdTint);
+  if (vdN.a < 0.5) discard;
+  diffuseColor.rgb = vdA.rgb * vdTintV;
+  // pixel depth: move the shading point into the crown
+  vdImpWp = vdWp - vdIv * (vdA.a * 2.0 - 1.0) * vdIR;
   {
     vec3 ln = normalize(vdN.xyz * 2.0 - 1.0);
     float c = cos(vdRot), s = sin(vdRot);
     vdImpN = normalize(vec3(c * ln.x + s * ln.z, ln.y, -s * ln.x + c * ln.z));
   }`],
         ['#include <normal_fragment_maps>', 'normal = normalize((viewMatrix * vec4(vdImpN, 0.0)).xyz);\n#include <normal_fragment_maps>'],
+        ['#include <lights_fragment_end>', `
+  {
+    vec3 Vw = normalize(vdImpWp - cameraPosition);
+    totalEmissiveRadiance += vdFoliageTransmission(Vw, vdImpN, diffuseColor.rgb) * vdTr;
+  }
+#include <lights_fragment_end>`],
       ],
-      shadow: { pos: 'vdWp', normal: 'vdImpN', above: 'vdAbove' },
+      shadow: { pos: 'vdImpWp', normal: 'vdImpN', above: 'max(vdAbove - (vdWp.y - vdImpWp.y), 0.0)' },
     });
     return m;
   }
 
-  depthMaterial(shared: SharedUniforms): MeshDepthMaterial {
+  depthMaterial(shared: SharedUniforms, uniforms: Record<string, IUniform>, key: string): MeshDepthMaterial {
     const m = new MeshDepthMaterial();
     patchMaterial(m, shared, {
-      key: 'impostorDepth',
-      uniforms: this.uniforms,
+      key: 'impostorDepth' + key,
+      uniforms,
       vertexPars: IMPOSTOR_GLSL + IMP_VERT_PARS,
       fragmentPars: IMPOSTOR_GLSL + IMP_FRAG_PARS,
       vertex: [['#include <begin_vertex>', 'vdCompute();\nvec3 transformed = vdPos;']],
-      fragment: [['#include <alphatest_fragment>', '{ vec4 a, n; vdImpSample(a, n); if (a.a < 0.5) discard; }\n#include <alphatest_fragment>']],
+      fragment: [['#include <alphatest_fragment>', '{ vdImpDither(); vec4 a, n; vdImpSample(a, n); if (n.a < 0.5) discard; }\n#include <alphatest_fragment>']],
     });
     return m;
   }
 
   dispose(): void {
-    this.albedo.dispose();
-    this.normal.dispose();
+    this.albedo?.dispose();
+    this.normal?.dispose();
   }
 }

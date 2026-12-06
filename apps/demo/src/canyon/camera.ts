@@ -61,13 +61,14 @@ export class CameraRig {
         if (this.pos.y < gy) this.pos.y = gy;
         cam.position.copy(this.pos);
         // shake: road buzz at speed, off-road rumble, impacts
-        const sh = 0.006 * (speed / 40) ** 2 + (car.surface === 'road' ? 0 : 0.02 * Math.min(1, speed / 20)) + car.impact * 0.12;
+        const sh = 0.008 * (speed / 35) ** 2 + (car.surface === 'road' ? 0 : 0.02 * Math.min(1, speed / 20)) + car.impact * 0.12;
         cam.position.x += Math.sin(this.t * 37.1) * sh; cam.position.y += Math.sin(this.t * 43.7 + 1) * sh; cam.position.z += Math.sin(this.t * 31.3 + 2) * sh;
         const f = car.fwd(v3);
         this.focus.copy(p).addScaledVector(f, 2.5 * lookahead).setY(p.y + 1.0);
         cam.lookAt(this.focus);
         this.focus.copy(p).setY(p.y + 0.7);
-        fov += Math.max(0, Math.min(1, (speed - 8) / 55)) * 16 + (car.boosting ? 5 : 0);
+        // speed sensation: the lens widens through the first 150 km/h (and more under boost)
+        fov += Math.pow(Math.max(0, Math.min(1, (speed - 4) / 38)), 0.8) * 15 + (car.boosting ? 6 : 0);
         break;
       }
       case 'orbit': {
@@ -109,7 +110,8 @@ export class CameraRig {
       if (this.shot === 0 || this.shot === 3) {
         // trackside: a spot ahead of the car, the car drives past
         const { p: rp, out } = this.track.frame(car.s + 70 + car.speed * 2);
-        const o = this.track.outSign * this.side * (7.5 + Math.random() * 4);
+        // on the gravel shoulder: the verge beyond it is full of shrubs that would fill the lens
+        const o = this.track.outSign * this.side * (5.6 + Math.random() * 1.1);
         this.anchor.copy(rp).addScaledVector(out, o);
         this.anchor.y = car.groundY(this.anchor.x, this.anchor.z) + 0.9 + Math.random() * 1.5;
         this.shotLen = 6.5;

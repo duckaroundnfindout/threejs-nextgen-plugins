@@ -77,6 +77,9 @@ uniform vec4 vdScaleA;     // world tile size of grass, dirt, rock, sand
 uniform vec4 vdScaleB;     // snow tile, far multiplier, far start, far end
 uniform vec4 vdLook;       // height-blend sharpness, normal strength, macro variation, layers ready
 uniform vec3 vdGrassTint;
+uniform sampler2D vdForestTex;   // R: canopy cover of the scattered trees (0..1)
+uniform vec4 vdForestP;          // canopy fade start, end (m), 0, 0
+uniform vec3 vdForestCol;
 varying vec3 vdW;
 vec3 vdNw; float vdRough;
 
@@ -120,6 +123,21 @@ void vdSplat(float dist, vec3 N, vec4 ctrl, vec4 nz, float wts[5], out vec3 alb,
       a += ax * tw.x + az * tw.z;
       // side-plane normals as top-style xy so the generic perturbation below applies
       n += vec4(nx.yx, nx.zw) * tw.x + nzp * tw.z;
+      if (dist < 260.0) {
+        // second, finer rock octave on cliffs: sharp cracks and edges close up
+        float s2 = s * 0.27, k = (1.0 - smoothstep(120.0, 260.0, dist)) * (1.0 - tw.y);
+        vec4 fa = vec4(0.0), fn = vec4(0.0), fa2 = vec4(0.0), fn2 = vec4(0.0);
+        vdLayer(i, vdRot(vdW.zy) / s2, vdRot(dzy) / s2, vdRot(dzyy) / s2, fa, fn, tw.x / max(tw.x + tw.z, 1e-3));
+        vdLayer(i, vdRot(vdW.xy) / s2, vdRot(dxy) / s2, vdRot(dxyy) / s2, fa2, fn2, tw.z / max(tw.x + tw.z, 1e-3));
+        fa += fa2; fn = vec4(fn.yx, fn.zw) + fn2;
+        a.rgb *= mix(vec3(1.0), fa.rgb * 2.2, 0.55 * k);
+        a.a = mix(a.a, a.a * 0.6 + fa.a * 0.5, k);
+        n.xy = mix(n.xy, n.xy + (fn.xy - 0.5) * 1.3, k);
+        n.w *= mix(1.0, fn.w * 1.2, 0.5 * k);
+      }
+      // strata: warped horizontal banding of the rock faces
+      float band = sin((vdW.y + (nz.y - 0.5) * 40.0 + a.a * 6.0) * 0.42) * sin((vdW.y + nz.x * 25.0) * 0.11 + 1.3);
+      a.rgb *= 1.0 + band * 0.12 * (1.0 - tw.y);
     } else
 #endif
     {
@@ -153,35 +171,68 @@ const TERRAIN_FRAG_MAIN = /* glsl */ `
 {
   vec2 tuv = vdTerrainUv(vdW.xz);
   vec3 N = vdDecodeNormal(texture(vdNormalTex, tuv));
+  vec2 farXz;
+  float farW = vdFarRing(vdW.xz, farXz);
+  if (farW > 0.0) {
+    // the far ring's heights are not the mirrored ones: derive the normal from them
+    float e = vdTerrain.y * 4.0;
+    float hl = vdHeightLvl(vdW.xz - vec2(e, 0.0), 2), hr = vdHeightLvl(vdW.xz + vec2(e, 0.0), 2);
+    float hd = vdHeightLvl(vdW.xz - vec2(0.0, e), 2), hu = vdHeightLvl(vdW.xz + vec2(0.0, e), 2);
+    N = normalize(mix(N, normalize(vec3(hl - hr, 2.0 * e, hd - hu)), min(1.0, farW * 8.0)));
+  }
   vec4 ctrl = texture(vdControlTex, tuv);
   vec4 nz = vdNoise(vdW.xz);
   vec4 w4; float snow;
-  vdRules(vdW.y, N.y, ctrl, nz, w4, snow);
+  vdRules(vdW.y, N, ctrl, nz, w4, snow);
   float wts[5] = float[5](w4.x, w4.y, w4.z, w4.w, snow);
   float dist = length(vdW - cameraPosition);
+  float slope = 1.0 - N.y;
   vec3 alb = vec3(0.3); float ao = 1.0; vdRough = 0.9; vdNw = N;
   if (vdLook.w > 0.5) vdSplat(dist, N, ctrl, nz, wts, alb, vdRough, vdNw, ao);
   else alb = vec3(0.09, 0.1, 0.06) * w4.x + vec3(0.12, 0.09, 0.06) * w4.y + vec3(0.2) * w4.z + vec3(0.3, 0.27, 0.22) * w4.w + vec3(0.8) * snow;
-  // macro variation: hue/brightness drift, greener hollows, drier alpine grass
   float alt = clamp((vdW.y - vdRulesB.x) / vdRulesB.y, 0.0, 1.0);
-  float gw = w4.x / max(dot(w4, vec4(1.0)) + snow, 1e-3);
-  vec3 tint = mix(vec3(1.0), vdGrassTint * mix(vec3(1.0), vec3(1.25, 1.05, 0.7), alt * 0.8 + (nz.z - 0.5) * 0.6), gw);
-  alb *= tint * mix(1.0 - vdLook.z, 1.0 + vdLook.z, nz.z * 0.6 + nz.x * 0.4);
-  alb = mix(alb, alb * vec3(0.8, 1.0, 0.75), clamp((ctrl.z - 0.5) * 2.0, 0.0, 1.0) * gw);
+  float wsum = max(dot(w4, vec4(1.0)) + snow, 1e-3);
+  float gw = w4.x / wsum;
+  // scree: alpine bare ground below the cliffs reads as grey gravel, not soil
+  float scree = (w4.y / wsum) * smoothstep(0.1, 0.55, alt + slope * 0.8 + (nz.y - 0.5) * 0.4);
+  if (scree > 0.02 && vdLook.w > 0.5) {
+    vec3 gr = textureGrad(vdAlbedoArr, vec3(vdRot(vdW.xz) / (vdScaleA.z * 0.22), 2.0), dFdx(vdW.xz) / (vdScaleA.z * 0.22), dFdy(vdW.xz) / (vdScaleA.z * 0.22)).rgb;
+    alb = mix(alb, gr * vec3(1.05, 1.03, 1.0) * (0.8 + 0.4 * nz.w), scree * 0.85);
+  }
+  // macro variation: brightness drift
+  alb *= mix(1.0 - vdLook.z, 1.0 + vdLook.z, nz.z * 0.6 + nz.x * 0.4);
+  // ground cover: under and beyond the grass the terrain takes the meadow colour of the blades
+  // (same field, same dry patches), dominating with distance so the far field matches
+  float dryM;
+  vec3 meadow = vdMeadow(vdW.xz, alt, nz, dryM) * vdGrassTint;
+  float cover = gw * mix(0.5, 0.92, smoothstep(6.0, 70.0, dist));
+  alb = mix(alb, meadow * mix(vec3(0.95), vec3(0.85, 1.0, 0.8), clamp((ctrl.z - 0.5) * 2.0, 0.0, 1.0)), cover);
+  // forests beyond the impostor range (and in the far ring): canopy colour from the scattered tree density
+  {
+    float fd = texture(vdForestTex, tuv).r;
+    if (farW > 0.0) fd = mix(fd, texture(vdForestTex, vdTerrainUv(farXz)).r, farW);
+    float fk = max(smoothstep(vdForestP.x, vdForestP.y, dist), step(0.001, farW) * step(vdForestP.x, 1e7)) * fd * (1.0 - snow);
+    alb = mix(alb, vdForestCol * (0.8 + 0.4 * nz.z), fk);
+    vdRough = mix(vdRough, 0.85, fk);
+    vdNw = normalize(mix(vdNw, N, fk));
+  }
   // erosion channels stay darker and damp
   float damp = clamp(ctrl.x * 1.5 - 0.3, 0.0, 1.0) * (1.0 - snow);
   alb *= 1.0 - damp * 0.35;
   vdRough = mix(vdRough, 0.55, damp * 0.5);
   // shoreline: wet band above the water level, darker silt below it
-  float shore = 1.0 - smoothstep(vdRulesA.x, vdRulesA.x + 0.9 + nz.w * 0.6, vdW.y);
-  alb *= mix(1.0, 0.55, shore);
-  vdRough = mix(vdRough, 0.25, shore * step(vdRulesA.x - 0.05, vdW.y));
+  // shoreline: wet band above the water level (rising and falling with a slow swash), darker silt below
+  float swash = 0.12 * sin(vdTime * 0.7 + dot(vdW.xz, vec2(0.11, 0.07))) * vdWind.z;
+  float shore = 1.0 - smoothstep(vdRulesA.x + swash, vdRulesA.x + swash + 0.7 + nz.w * 0.9, vdW.y);
+  alb *= mix(1.0, 0.5, shore);
+  vdRough = mix(vdRough, 0.18, shore * step(vdRulesA.x - 0.05, vdW.y));
   float cav = mix(1.0, smoothstep(0.85, 0.35, ctrl.w) * 0.55 + 0.45, 0.6);
   diffuseColor.rgb = alb * mix(1.0, ao, 0.7) * cav;
 }
 `;
 
 export class TerrainMesh {
+  static readonly blankForest = (() => { const t = new DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1); t.needsUpdate = true; return t; })();
   readonly mesh: Mesh<InstancedBufferGeometry, MeshStandardMaterial>;
   readonly material: MeshStandardMaterial;
   readonly depthMaterial: MeshDepthMaterial;
@@ -212,6 +263,7 @@ export class TerrainMesh {
   freeze = false;
   /** draw mirrored terrain around the world bounds (distant horizon) */
   farRing = true;
+  private readonly defines: Record<string, string | number> = {};
 
   constructor(data: TerrainData, private shared: SharedUniforms, private q: QualitySettings) {
     this.data = data;
@@ -290,19 +342,22 @@ export class TerrainMesh {
       vdScaleB: { value: new Vector4(6, 5.3, 25, 140) },
       vdLook: { value: new Vector4(0.9, 1.0, 0.12, 0) },
       vdGrassTint: { value: new Vector3(1, 1, 1) },
+      vdForestTex: { value: TerrainMesh.blankForest },
+      vdForestP: { value: new Vector4(1e8, 1e9, 0, 0) },
+      vdForestCol: { value: new Vector3(0.028, 0.05, 0.026) },
     };
 
     const vert: Array<[string, string]> = [
       ['#include <beginnormal_vertex>', 'vdCompute();\nvec3 objectNormal = vdNrm;\n#ifdef USE_TANGENT\nvec3 objectTangent = vec3(1.0, 0.0, 0.0);\n#endif'],
       ['#include <begin_vertex>', 'vec3 transformed = vdPos;\nvdW = vdPos;'],
     ];
-    const defines: Record<string, string | number> = {};
+    const defines = this.defines;
     if (q.triplanar) defines.VD_TRIPLANAR = 1;
     if (q.twoScale) defines.VD_TWO_SCALE = 1;
     this.material = new MeshStandardMaterial({ color: 0xffffff, roughness: 1, metalness: 0 });
     this.material.name = 'verdant:terrain';
     patchMaterial(this.material, shared, {
-      key: 'terrain' + (q.triplanar ? 't' : '') + (q.twoScale ? 's' : ''),
+      key: 'terrain',
       uniforms: this.uniforms,
       defines,
       vertexPars: TERRAIN_VERT_PARS,
@@ -335,6 +390,18 @@ export class TerrainMesh {
     // its sun shadows come from Verdant's horizon map instead.
     this.mesh.userData.luminaIgnore = true;
     this.mesh.matrixAutoUpdate = false;
+  }
+
+  /** Re-read the tier's shader switches (triplanar, two-scale); recompiles when they changed. */
+  applyQuality(): void {
+    const d = this.defines, q = this.q;
+    const want: Record<string, number> = {};
+    if (q.triplanar) want.VD_TRIPLANAR = 1;
+    if (q.twoScale) want.VD_TWO_SCALE = 1;
+    if (JSON.stringify(want) === JSON.stringify(d)) return;
+    for (const k of Object.keys(d)) delete d[k];
+    Object.assign(d, want);
+    this.material.needsUpdate = true;
   }
 
   setLayers(albedo: DataArrayTexture, normal: DataArrayTexture): void {
@@ -445,6 +512,13 @@ export class TerrainMesh {
     const mi = (v: number) => { const m = ((v % (2 * n)) + 2 * n) % (2 * n); return m >= n ? 2 * n - 1 - m : m; };
     const k = (mi(j) * n + mi(i)) * 2;
     const x0 = -this.size / 2 + i * s, z0 = -this.size / 2 + j * s;
+    if (i < 0 || j < 0 || i >= n || j >= n) {
+      // far ring: heights blend into a rotated copy (vdFarRing), so use the global range
+      const g = this.minmax[this.minmax.length - 1];
+      this.box.min.set(x0, g[0], z0);
+      this.box.max.set(x0 + s, g[1] * 1.12 + 50, z0 + s);
+      return this.box;
+    }
     this.box.min.set(x0, mm[k], z0);
     this.box.max.set(x0 + s, mm[k + 1], z0 + s);
     return this.box;

@@ -87,7 +87,9 @@ export class Vehicle {
 
     const v = this.vx, vabs = Math.abs(v);
     // speed-sensitive steering, smoothed
-    const maxSteer = 0.6 / (1 + vabs / 16);
+    // (lock falls off faster with speed so full keyboard steer at 110 km/h is a hard turn at the
+    // grip limit, not a spin)
+    const maxSteer = 0.6 / (1 + vabs / 11);
     const target = -c.steer * maxSteer;
     this.delta += Math.max(-dt * 3.2, Math.min(dt * 3.2, target - this.delta));
 
@@ -111,7 +113,7 @@ export class Vehicle {
     this.slipF = Math.atan2(this.vy + A * this.r, vs) - this.delta * Math.sign(v || 1);
     this.slipR = Math.atan2(this.vy - B * this.r, vs);
     const tyre = (slip: number, n: number, m: number) => -m * n * Math.tanh(slip * 7) * (1 - 0.12 * Math.min(1, Math.abs(slip) * 2));
-    const rearMu = c.handbrake ? mu * 0.5 : mu * (this.boosting ? 0.92 : 1);
+    const rearMu = c.handbrake ? mu * 0.5 : mu * (this.boosting ? 0.95 : 1.07);
     const fyf = tyre(this.slipF, nf, mu), fyr = tyre(this.slipR, nr, rearMu);
     const cd = Math.cos(this.delta);
     const axb = fx / M + this.r * this.vy;
@@ -123,6 +125,13 @@ export class Vehicle {
     this.vx += axb * dt;
     this.vy = (this.vy + ayb * dt) * k;
     this.r = (this.r + rdot * dt) * k + rKin * (1 - k);
+    // stability assist: pull the yaw rate back towards what the steering and grip allow, gently,
+    // and not while the handbrake or a power slide is asked for (drifts stay possible)
+    if (!c.handbrake && !(this.boosting && c.throttle > 0.5) && vabs > 8) {
+      const rMax = (mu * G) / vabs, rWant = Math.max(-rMax, Math.min(rMax, (v * Math.tan(this.delta)) / WB));
+      const over = Math.abs(this.r) > Math.abs(rWant) && Math.sign(this.r) === Math.sign(rWant || this.r);
+      if (over) this.r += (rWant - this.r) * Math.min(1, dt * 2.2);
+    }
     if (c.throttle <= 0 && c.brake <= 0 && vabs < 0.3) this.vx *= 0.9;
     this.ax = axb; this.ay = (fyf * cd + fyr) / M;
 
@@ -233,7 +242,7 @@ export function autopilot(v: Vehicle, track: Track, aggression = 1): Controls {
   const cy = Math.cos(v.yaw), sy = Math.sin(v.yaw);
   const fwd = tx * cy - tz * sy, left = -tx * sy - tz * cy;
   const ang = Math.atan2(left, Math.max(0.5, fwd));
-  const maxSteer = 0.6 / (1 + spd / 16);
+  const maxSteer = 0.6 / (1 + spd / 11);
   const steer = Math.max(-1, Math.min(1, (-ang * 1.6) / maxSteer));
   let vmax = 40 * aggression;
   for (let ds = 10; ds < 140; ds += 10) {

@@ -98,14 +98,18 @@ uniform vec4 ptMap;         // 1/tile (1/m), hexes per tile, blend sharpness, no
 uniform vec4 ptLayout;      // cols, rows, stagger K, per-cell tone jitter
 uniform vec2 ptRot;         // cos, sin of the mapping rotation
 uniform vec3 ptOffset;      // per-material random offset (tile units)
-uniform vec3 ptTint;
-uniform vec3 ptTint2;
+uniform vec3 ptTint;        // live colour of the primary tint layer (linear)
+uniform vec3 ptTint2;       // ... secondary layer
+uniform vec3 ptTintRef;     // baked reference colour of the primary layer (linear)
+uniform vec3 ptTintRef2;    // ... secondary layer
+uniform vec4 ptGround;      // parallax depth (uv units per height unit), grazing coverage, 0, 0
+uniform vec4 ptWetP;        // per-surface wetness, porosity (darkening), pooling, 0
 uniform vec4 ptWearP;       // wear, feature mode, normal hide, macro variation
 uniform vec4 ptFade0;       // albedo multiplier / roughness add at wear 0
 uniform vec4 ptFade1;       // ... at wear 1
 uniform vec4 ptWeather;     // dirt, streaks, moss, dust response
 uniform vec4 ptEdge;        // edge-wear reveal, edge lighten, ao strength, roughness scale
-uniform vec4 ptMisc;        // ground height (fallback), metal add, roughness bias, unused
+uniform vec4 ptMisc;        // ground height (fallback), metal add, roughness bias, tint of the intact state
 
 #if PT_GRIME
 uniform highp sampler3D ptGrime;
@@ -172,6 +176,9 @@ PtS ptTap( vec2 uv, vec2 dx, vec2 dy, ivec2 v ) {
   // offsets quantised to the structure period along u (corrugation stays coherent), no rotation
   vec2 off = vec2( floor( h.x * ptLayout.x ) / ptLayout.x, h.y );
   return ptFetch( uv + off, dx, dy );
+#elif PT_TILING == 4
+  // offsets along u only (bedded rock: layers stay continuous), no rotation
+  return ptFetch( uv + vec2( h.x, 0.0 ), dx, dy );
 #else
   vec2 off = h.xy;
   #if PT_ROTATE
@@ -232,6 +239,66 @@ PtS ptSample( vec2 uv, vec2 dx, vec2 dy ) {
 #endif
 }
 
+#if PT_POM
+// height only (texA.a) with the same stochastic tiling as ptSample: used by the parallax march
+float ptTapH( vec2 uv, vec2 dx, vec2 dy, ivec2 v ) {
+  vec4 h = ptHash4( v );
+#if PT_TILING == 2
+  return textureGrad( ptTexA, uv + vec2( floor( h.x * ptLayout.x ) / ptLayout.x, h.y ), dx, dy ).a;
+#elif PT_TILING == 4
+  return textureGrad( ptTexA, uv + vec2( h.x, 0.0 ), dx, dy ).a;
+#elif PT_ROTATE
+  float a = h.z * 6.2831853;
+  float c = cos( a ), sn = sin( a );
+  mat2 R = mat2( c, sn, -sn, c );
+  return textureGrad( ptTexA, R * uv + h.xy, R * dx, R * dy ).a;
+#else
+  return textureGrad( ptTexA, uv + h.xy, dx, dy ).a;
+#endif
+}
+float ptHeight( vec2 uv, vec2 dx, vec2 dy ) {
+#if PT_TILING == 1
+  return ptCells( uv, dx, dy ).a.a;
+#elif PT_TILING == 3
+  return textureGrad( ptTexA, uv, dx, dy ).a;
+#else
+  vec3 w; ivec2 v1, v2, v3;
+  ptTriGrid( uv * ptMap.y, w, v1, v2, v3 );
+  w = pow( max( w, 0.0 ), vec3( ptMap.z ) );
+  w /= dot( w, vec3( 1.0 ) );
+  float m = ptMeanA.a;
+  float d = w.x * ( ptTapH( uv, dx, dy, v1 ) - m ) + w.y * ( ptTapH( uv, dx, dy, v2 ) - m ) + w.z * ( ptTapH( uv, dx, dy, v3 ) - m );
+  return clamp( m + d * inversesqrt( dot( w, w ) ), 0.0, 1.0 );
+#endif
+}
+// Parallax occlusion march along the view ray through the height layer (reference plane = mean
+// height, so the average surface stays on the geometry). Adaptive: the step count follows the
+// on-screen parallax extent in pixels, and the effect fades out below ~1 px (far / steep views
+// cost nothing). vt: view direction in uv units (tangential), vn: along the height axis.
+vec2 ptPom( vec2 uv, vec2 dx, vec2 dy, vec2 vt, float vn, out float fade ) {
+  vec2 total = vt / max( vn, 0.1 ) * ptGround.x;
+  float px = length( total ) / max( max( length( dx ), length( dy ) ), 1e-7 );
+  fade = smoothstep( 0.6, 2.0, px );
+  if ( fade <= 0.0 ) return uv;
+  float n = clamp( px * 0.6, 4.0, 20.0 );
+  float st = 1.0 / n;
+  vec2 p = uv + total * ( 1.0 - ptMeanA.a );
+  float z = 1.0, zp = 1.0;
+  float h = ptHeight( p, dx, dy ), hp = h;
+  for ( int i = 0; i < 20; i++ ) {
+    if ( h >= z || float( i ) >= n ) break;
+    zp = z; hp = h;
+    z -= st;
+    p -= total * st;
+    h = ptHeight( p, dx, dy );
+  }
+  float d0 = hp - zp, d1 = h - z;
+  float t = ( d1 >= 0.0 && d0 < 0.0 ) ? d0 / ( d0 - d1 ) : 1.0;
+  vec2 hit = p + total * st * ( 1.0 - t );
+  return mix( uv, hit, fade );
+}
+#endif
+
 vec3 ptSoftLight( vec3 base, vec3 blend, float amt ) {
   return mix( base, base * blend * 2.0, amt );
 }
@@ -275,8 +342,19 @@ export const SURFACE_FRAG_MAIN = /* glsl */ `
     pert += wp.x * vec3( 0.0, t.y, t.x );
   }
   // Y projection: u along x, v along z
+  float pomFade = 0.0;
   if ( wp.y > 0.0 ) {
-    PtS s = ptSample( Rm * P.xz, Rm * dPx.xz, Rm * dPy.xz );
+    vec2 uvY = Rm * P.xz, dxY = Rm * dPx.xz, dyY = Rm * dPy.xz;
+#if PT_POM
+    {
+      vec3 V = normalize( cameraPosition - vPtWPos );
+  #if PT_SPACE == 1
+      V = vec3( dot( V, vPtB0 ), dot( V, vPtB1 ), dot( V, vPtB2 ) );
+  #endif
+      if ( nM.y > 0.5 && V.y > 0.02 ) uvY = ptPom( uvY, dxY, dyY, Rm * V.xz, V.y, pomFade );
+    }
+#endif
+    PtS s = ptSample( uvY, dxY, dyY );
     vec2 t = s.b.xy * Rm;
     S.a += s.a * wp.y; S.b.zw += s.b.zw * wp.y; S.c += s.c * wp.y;
     pert += wp.y * vec3( t.x, 0.0, t.y );
@@ -294,6 +372,17 @@ export const SURFACE_FRAG_MAIN = /* glsl */ `
   float ao = S.b.w;
   float wearT = S.c.x, feat = S.c.y, metal = S.c.z, tintM = S.c.w;
   float hl = h01 - ptMeanA.a;
+#if PT_POM
+  // far field: at grazing views the tall layer (blades, stones) hides what lies between them.
+  // Near the camera the parallax march resolves that per pixel; further away it is statistical.
+  {
+    float gz = 1.0 - abs( dot( normalize( cameraPosition - vPtWPos ), nW ) );
+    float cov = ptGround.y * smoothstep( 0.45, 0.97, gz ) * ( 1.0 - pomFade * 0.7 );
+    alb = mix( alb, ptTintRef, cov * 0.8 );
+    tintM = mix( tintM, 1.0, cov );
+    ao = mix( ao, 1.0, cov * 0.7 );
+  }
+#endif
 
   // ---------------- macro variation (one 3D fetch, no projection) ---------
   vec4 mac = texture( ptNoise, vPtWPos * 0.061 );
@@ -327,6 +416,7 @@ export const SURFACE_FRAG_MAIN = /* glsl */ `
   float aaW = 0.04 + fwidth( wearT );
   float rev = feat * smoothstep( wearT - aaW, wearT + aaW, W );
   float hide = max( feat - rev, 0.0 );
+  tintM = mix( tintM, ptMisc.w, hide * ( 1.0 - ptWearP.y ) );
   vec3 hidden = ptWearP.y > 0.5 ? alb * ptIntact2.yzw : ptIntact.rgb;
   alb = mix( alb, hidden, hide );
   rough = mix( rough, ptIntact.a, hide * ( 1.0 - ptWearP.y ) );
@@ -337,8 +427,12 @@ export const SURFACE_FRAG_MAIN = /* glsl */ `
   float Wf = clamp( ptWearP.x * ( 0.7 + 0.6 * mac.g ), 0.0, 1.0 );
   alb *= mix( ptFade0.rgb, ptFade1.rgb, Wf );
   rough += mix( ptFade0.w, ptFade1.w, Wf );
-  // live tints (primary / secondary)
-  alb *= mix( ptTint2, ptTint, tintM );
+  // live tints: the texel is modelled as reference colour x variation, where the reference is the
+  // mix of the two layer colours by the tint mask; the live colour replaces the reference. Exact
+  // for pure layers, and mixed texels (anti-aliased edges, mips) blend the colours instead of
+  // multiplying one layer's ratio onto the other (no pink fringes, no blow-up on dark references).
+  alb *= mix( ptTint2, ptTint, tintM ) / max( mix( ptTintRef2, ptTintRef, tintM ), vec3( 0.004 ) );
+  alb = min( alb, vec3( 0.95 ) );
   // macro variation: brightness, a touch of hue, roughness
   alb *= 1.0 + macV * 0.22 * ptWearP.w;
   alb *= mix( vec3( 1.0 ), vec3( 1.04, 1.0, 0.94 ), clamp( ( mac.b - 0.5 ) * 2.0, -1.0, 1.0 ) * 0.5 * ptWearP.w );
@@ -460,12 +554,15 @@ export const SURFACE_FRAG_MAIN = /* glsl */ `
   }
 #endif
 
-  if ( ptSurfWet > 0.001 ) {
-    // porous darkening, glossy film, standing water in low spots of up-facing surfaces
+  float wetS = max( ptSurfWet, ptWetP.x );
+  if ( wetS > 0.001 ) {
+    // porous darkening, glossy film, standing water in low spots of up-facing surfaces.
+    // ptWetP.y = porosity (sand / soil darken a lot), ptWetP.z = how readily water pools.
     float up = smoothstep( 0.6, 0.95, nWp.y );
-    float pool = up * smoothstep( 0.0, 0.25, ptSurfWet * 0.35 - hl * 1.5 + ( mac.b - 0.5 ) * 0.6 );
-    alb *= mix( 1.0, 0.55 + 0.45 * dot( alb, vec3( 0.2126, 0.7152, 0.0722 ) ), ptSurfWet );
-    rough = mix( rough, rough * 0.35, ptSurfWet );
+    float pool = up * smoothstep( 0.0, 0.25, ( wetS * 0.35 - hl * 1.5 + ( mac.b - 0.5 ) * 0.6 ) * ptWetP.z + ( ptWetP.z - 1.0 ) * 0.3 );
+    float dk = 0.55 + 0.45 * dot( alb, vec3( 0.2126, 0.7152, 0.0722 ) );
+    alb *= mix( 1.0, mix( 1.0, dk, ptWetP.y ), wetS );
+    rough = mix( rough, rough * mix( 0.7, 0.35, ptWetP.y ), wetS );
     rough = mix( rough, 0.03, pool );
     alb *= 1.0 - 0.25 * pool;
     nWp = normalize( mix( nWp, nW, pool ) );

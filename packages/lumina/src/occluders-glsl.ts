@@ -69,7 +69,8 @@ float occBoxSD(vec3 p, vec3 h) {
 // receiver weight: 0 inside the occluder (its own surface / interior), 1 clearly outside.
 // Capsules are fat stand-ins for thin characters, so the fade starts well inside the radius.
 float occOutside(Occ o, vec3 P) {
-  if (o.r < 0.0) return step(-0.02, occBoxSD(occInvRot(o.q, P - o.a), o.b));
+  // boxes: soft over a few cm so receivers grazing the box face do not get a hard AO seam
+  if (o.r < 0.0) return smoothstep(-0.06, 0.04, occBoxSD(occInvRot(o.q, P - o.a), o.b));
   float d = length(P - occSegClosest(o.a, o.b, P));
   return smoothstep(0.6 * o.r, o.r, d);
 }

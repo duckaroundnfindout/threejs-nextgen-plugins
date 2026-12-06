@@ -7,7 +7,8 @@ at many levels of detail. Every frame it picks, per instance, the set of cluster
 simplification error projects to less than about one pixel, and draws that set. The result is
 watertight and continuous: there are no discrete LOD pops between meshes, and no cracks
 between neighbouring regions at different detail. Building runs in Rust compiled to WebAssembly
-inside Web Workers. Selection runs in the same WASM module (SIMD) on the main thread. Drawing
+inside Web Workers. Selection runs in the same WASM module (SIMD), on the main thread or, with
+`asyncSelection`, in a dedicated worker with about one frame of latency. Drawing
 uses three's own `BatchedMesh` multi-draw path, so **any built-in material works unchanged**,
 including shadows, the core depth prepass and `onBeforeCompile` patches.
 
@@ -53,6 +54,13 @@ const { meshes, assets } = await strata.virtualize(gltf.scene, {
   onProgress: (p) => (bar.value = p),
 });
 ```
+
+`virtualize` builds each distinct `BufferGeometry` once: meshes that share a geometry (glTF
+nodes instancing one mesh, clones) share one `StrataAsset`. `strata.build(geometry)` memoises
+per geometry too (keyed by build options and attribute versions), so calling it again, or
+concurrently, returns the same asset without a second worker job. The memo entry is dropped
+when the asset is disposed or the build fails; `cache: false` bypasses it.
+`assets[i]` is the asset of `meshes[i]` (shared entries are the same object).
 
 `virtualize` replaces each dense `Mesh` in place with a `StrataMesh`. It keeps the name,
 transform, material, shadow flags, visibility, renderOrder, userData and sibling order. Builds
@@ -114,10 +122,14 @@ All knobs are runtime switches. The demo exposes all of them in the GUI.
 | `debug` | `'none'` | `'clusters'` (random colour per cluster), `'lod'` (heat map by DAG level), `'wireframe'` |
 | `viewportHeight` | `0` | override the pixel height used for error projection |
 | `cache` | `true` | IndexedDB cache of built blobs (`clearStrataCache()` clears it) |
+| `asyncSelection` | `false` | select cuts in a worker; `update()` applies the newest finished cut (see below) |
+| `asyncGuardDegrees` | `1` | minimum frustum guard band (degrees per side) for async selection |
 
 `StrataMesh.virtualized = false` forces brute force for one mesh. `strata.stats` reports
 `sourceTriangles`, `drawnTriangles`, `drawnClusters`, `draws` (multi-draw ranges after
-merging), `shadowTriangles`, `instances`, `selectionMs` and `pixelError` (the τ actually used).
+merging), `shadowTriangles`, `instances`, `selectionMs` (main-thread time of `update()`) and
+`pixelError` (the τ actually used). With `asyncSelection` it also reports `asyncAgeMs` (age of
+the cut drawn this frame), `workerSelectionMs`, `guardDegrees` and `guardSlack`.
 `mesh.stats` reports the same per mesh.
 
 ## How it works
@@ -193,6 +205,28 @@ merging), `shadowTriangles`, `instances`, `selectionMs` and `pixelError` (the τ
   instance-id texture (three's `_indirectTexture`) maps each range to its instance. The shared
   index buffer is uploaded once and never re-uploaded.
 
+### Asynchronous selection (`asyncSelection = true`)
+
+- A dedicated worker loads its own copy of the runtime and of every asset's selection part
+  (`[0, SEL_END)`, a few MB), and keeps one batch per `StrataMesh` with its own hysteresis state.
+- `update()` applies the newest finished worker cut (per mesh: draw ranges + per-draw instance
+  ids, transferred, no SharedArrayBuffer / COOP-COEP needed), then sends the current camera and
+  any changed instance matrices. Only one request is in flight; while it runs, newer cameras
+  replace the queued one, and the next request is posted as soon as a result arrives.
+- The drawn cut is therefore one or two frames old. LOD lag is harmless: an old cut is still a
+  complete, watertight cut. Culling lag is not, so the worker culls conservatively:
+  - the frustum planes come from a projection widened by a guard band of
+    `asyncGuardDegrees + angular speed × horizon` per side, with `horizon = 1.5 × (measured cut
+    age + 8 ms)` and the angular speed a decaying maximum (fast starts are covered at once,
+    the band relaxes after ~20 frames);
+  - frustum and normal-cone tests are inflated by `slack = linear speed × horizon` (frame word
+    57; the cone test adds `2·slack/minScale`, which bounds how far camera motion can move
+    `dot(v, axis)` and `cut·|v|`).
+- Meshes without a worker cut yet (new, or instance count changed since the request) are
+  selected synchronously that frame, so nothing blinks. Debug views and brute-force meshes are
+  always synchronous. One camera per frame (the async cut follows the camera passed to
+  `update()`); a moving `StrataMesh` is culled with its transform from the request.
+
 ### Caching
 
 `build` hashes the mesh (64-bit hash over positions, indices and attributes, plus the build
@@ -266,7 +300,7 @@ reports the demo HUD values. FPS is uncapped (`--disable-gpu-vsync`).
 
 **Runtime**, demo scene (622 instances of 5 assets, **1.60 B source triangles**, default knobs:
 τ = 1 px, hysteresis 0.15, shadow frustum culling on, `shadowErrorScale` 2).
-"frame ms" is measured with `window.__strataBench(40)`: `update` + `pipeline.render` +
+"frame ms" is measured with `window.__strataBench(40)` (always synchronous selection): `update` + `pipeline.render` +
 a 1-pixel `readPixels` that waits for the GPU, median of 40 frames. The demo's FPS counter is
 rAF-based and is not reliable for GPU-bound brute force runs.
 
@@ -306,6 +340,31 @@ noise on rock surfaces, with no silhouette changes (`shots/strata-ab-diff.png`).
 instances, brute force would be 3.2 B triangles per frame (main + shadow), which the demo does
 not attempt.
 
+**Asynchronous selection** (`asyncSelection`, default in the demo, `?async=0` to compare).
+`window.__strataMotionTest({ async, deg: 1.5, ms: 16 })` orbits the camera 1.5° per frame for
+90 frames with 16 ms between frames (≈ 94°/s at 60 Hz), times `update()` and
+`update() + pipeline.render()` on the main thread (medians, CPU submit only), and diffs the
+last frame against a synchronous selection for the same camera. Measured in Dec 2026 on a GPU
+shared with other jobs, so treat FPS as indicative only:
+
+| view | sync `update()` ms | async `update()` ms | main-thread frame ms sync → async | drawn tris while orbiting, sync → async | pixels > 96/765 off vs sync cut |
+|---|---|---|---|---|---|
+| mid | 3.8 | 0.0–0.1 | 3.9 → 0.2–0.3 | 7.86 M → 8.79 M (+12%) | 0.04% |
+| ground | 5.7–7.0 | 0.1–0.2 | 6.0–7.4 → 0.4–0.7 | 7.9–8.4 M → 10.4–10.9 M (+24–37%) | 0.02–0.04% |
+| far | 2.2–2.3 | 0.1 | 2.4–2.6 → 0.3 | 5.5–5.6 M → 5.6–5.8 M (+0–4%) | 0.02–0.03% |
+
+- The worker itself takes 1.9–5.5 ms per selection; the drawn cut is ~16 ms old at a 16 ms
+  frame interval (one frame).
+- Static camera: the guard band costs +3% drawn triangles (mid, 8.31 M → 8.57 M), and the
+  picture is pixel-identical to synchronous selection.
+- Orbiting: the extra triangles come from the adaptive guard band (4.3° per side at 94°/s,
+  9.8° at 240°/s, where drawn triangles rise by +53%).
+- The 0.02–0.04% differing pixels are scattered single pixels on rock surfaces (LOD of a cut one
+  frame old). A control run with a 30° guard band (so no frustum hole is possible) differs by
+  the same amount (0.035%), and the overlay (`show: true`) shows no edge holes.
+- Demo HUD (static, uncapped rAF, shared GPU): mid 125–172 fps / 5.0–6.5 ms main-thread frame
+  sync, 404–816 fps / 1.2–1.4 ms async; ground 145–190 fps sync, 573–601 fps async.
+
 **Loading / caching**:
 - A cached 400 k-triangle asset comes back from IndexedDB in 26 ms.
 - `strata.load()` of its 13 MB blob takes 0.4 ms (GPU upload happens at first render).
@@ -322,9 +381,12 @@ not attempt.
   Clusters near the 1-pixel error target still produce many small triangles, and GPU quad
   overdraw makes those inefficient. Use `pixelError` of 1–2.
 - **No occlusion culling.** Only frustum, normal-cone and LOD culling. A two-pass HZB scheme
-  was not implemented: it needs a GPU readback or GPU-driven draws that WebGL2 does not offer
-  without latency, and a non-conservative version would pop. It is skipped rather than shipped
-  half-right.
+  needs GPU-driven draws that WebGL2 does not offer. The realistic WebGL2 variant (async
+  readback of the previous frame's depth, 2–3 frames late) is only conservative if the old depth
+  is reprojected into the current view with disocclusions treated as empty. That needs a CPU
+  depth rasterizer, and the demo has little to gain from it: after moving selection to the
+  worker, the main-pass + shadow triangles (~15 M) cost about 1 ms of GPU time. It was therefore
+  not implemented; per-instance occluders would not be conservative either.
 - **Vertex-restricted simplification.** Collapses only target existing vertices, which means
   one shared vertex buffer and exact attributes, but slightly worse error than optimal QEM
   placement.
@@ -339,10 +401,13 @@ not attempt.
   normal bias hides it in the demo.
 - **One cut per `update()`.** A second camera in the same frame (reflection probes etc.) draws
   the main camera's cut.
-- **Main-thread selection cost** is ~O(drawn clusters + instances): 1.9–3.8 ms for the
-  622-instance / 1.6 B-triangle demo scene. Bigger scenes or `debug` views go past the 4 ms
-  guideline. Selection is single threaded; it could move to a worker with SharedArrayBuffer,
-  but that needs COOP/COEP headers.
+- **Selection cost** is ~O(drawn clusters + instances): 1.9–7 ms for the 622-instance /
+  1.6 B-triangle demo scene, single threaded. With `asyncSelection` it runs in a worker (main
+  thread ~0.1 ms), at the price of one frame of cut latency and a guard band that adds 3%
+  (static) to ~35% (fast rotation near rocks) triangles. Fast camera *starts* are covered by the
+  minimum band (`asyncGuardDegrees`) only for the first frame. Teleports (camera cuts) show
+  one frame of the old cut; call `update()` with `asyncSelection = false` for that frame. A
+  second camera per frame is not supported in async mode. Debug views stay synchronous.
 - **First render after `build`/`load` uploads the whole blob** (positions, normals and indices
   for all levels) in one `bufferData`. For a 100 MB asset that is a visible hitch. There is no
   incremental upload.
@@ -365,7 +430,7 @@ predicate for selecting a crack-free cut. What is the same, and what differs:
 |---|---|---|
 | hierarchy | clusters of 128 tris, groups, DAG, locked group borders | same idea; own partitioner (spatial bisection + FM refine, not METIS) |
 | simplifier | QEM with optimal placement, attribute-aware | vertex-restricted QEM (shared vertex buffer), geometric error only, measured Hausdorff-sample error |
-| cut selection | GPU, persistent-threads BVH traversal | CPU (WASM SIMD BVH4) per instance, main thread |
+| cut selection | GPU, persistent-threads BVH traversal | CPU (WASM SIMD BVH4) per instance, main thread or a worker (1 frame latency, guard band) |
 | temporal stability | — | hysteresis band with a monotone closure that keeps the cut exact-once |
 | culling | frustum + two-pass HZB occlusion | frustum + normal cone (+ shadow-camera frustum); **no occlusion** |
 | raster | hardware + software micro-raster, visibility buffer, deferred material passes | hardware only, normal forward/deferred three.js materials via multi-draw |
@@ -422,5 +487,7 @@ URL params:
 - `nocache=1`
 - `cull=0`
 - `backface=0`
+- `async=0|1` (selection in a worker; default 1)
+- `glbtest=1` (two glTF nodes sharing one mesh → `virtualize` builds once)
 
 Drop a `.glb` on the page to virtualize it.

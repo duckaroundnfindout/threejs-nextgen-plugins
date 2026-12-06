@@ -229,7 +229,8 @@ pub extern "C" fn rt_batch_local_ptr(id: u32) -> *mut f32 {
 /// Frame parameter block (64 x f32):
 /// [0..16) viewProj, [16..19) camera pos, 19 K, 20 tau, 21 hysteresis ratio, 22 ortho,
 /// 23 has-shadow-frustum, [24..40) object matrixWorld, [40..56) shadow camera viewProj,
-/// 56 shadow-cut tau (<= tau: shadows share the main cut).
+/// 56 shadow-cut tau (<= tau: shadows share the main cut), 57 camera-motion slack (world units,
+/// asynchronous selection; 0 = exact).
 #[no_mangle]
 pub extern "C" fn rt_frame_ptr() -> *mut f32 {
     g().frame.as_mut_ptr()
@@ -247,7 +248,7 @@ fn read_frame(f: &[f32; 64]) -> Frame {
     } else {
         None
     };
-    Frame { view_proj: vp, cam: [f[16], f[17], f[18]], k: f[19], tau: f[20], hyst: f[21], ortho: f[22] != 0.0, object: obj, shadow_vp, shadow_tau: f[56] }
+    Frame { view_proj: vp, cam: [f[16], f[17], f[18]], k: f[19], tau: f[20], hyst: f[21], ortho: f[22] != 0.0, object: obj, shadow_vp, shadow_tau: f[56], slack: f[57] }
 }
 
 /// Select the cut for every instance of a batch. Returns the main draw count.

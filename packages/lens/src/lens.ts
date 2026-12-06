@@ -90,8 +90,9 @@ export interface LensTaaSettings {
    */
   kernelSharpness: number;
   /**
-   * Cheaper resolve for low-end GPUs: no thin-feature locks, no anti-flicker, bilinear history
-   * fetch (1 tap instead of 5). Set by the 'potato' / 'low' quality tiers.
+   * Cheaper resolve for low-end GPUs: bilinear history fetch (1 tap instead of 5). Thin-feature
+   * locks and anti-flicker stay on (ALU only, on samples already fetched): without them wires
+   * break up and shimmer at the potato tier's 50 % scale. Set by the 'potato' / 'low' tiers.
    */
   lowQuality: boolean;
   /** Jitter sequence length; 0 = auto (8 at native, 8 x upscale^2 up to 32). */

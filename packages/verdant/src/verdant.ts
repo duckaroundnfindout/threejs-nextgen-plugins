@@ -6,7 +6,7 @@
  * time from `ctx.shared` (Atmos) and renders its shadow maps.
  */
 import { Color, Group, Vector3, Vector4, type Camera, type DirectionalLight, type Material, type Scene, type WebGLRenderer } from 'three';
-import type { Effect, FrameContext, NextGenPipeline } from '@threejs-nextgen/core';
+import type { Effect, FrameContext, NextGenPipeline, QualityScalable, QualityTier } from '@threejs-nextgen/core';
 import { patchMaterial, QUALITY, SharedUniforms, type Quality, type QualitySettings } from './shared';
 import { TerrainMesh, type TerrainData } from './terrain';
 import { Grass, type GrassSettings } from './grass';
@@ -54,6 +54,10 @@ export interface RuleOptions {
   /** altitude where alpine conditions start (more rock and dirt, drier grass) */
   treeLine: number;
   alpineRange: number;
+  /** snow-line difference (m) between slopes facing towards and away from the sun */
+  snowAspect: number;
+  /** compass direction (degrees, 0 = +X, 90 = +Z) that sunny slopes face; default: the sun's azimuth when Verdant starts */
+  sunward: number | null;
 }
 
 export interface VerdantOptions {
@@ -87,14 +91,26 @@ export interface WindSettings {
   gustiness: number;
 }
 
-const LARCH = { height: 17, crownRatio: 0.2, tier: 0.7, branches: 6, droop: 0.15, profile: 1.05, fullness: 0.45 };
-const LARCH_NEEDLES = new Color(0.16, 0.12, 0.02), LARCH_TIPS = new Color(0.42, 0.28, 0.04);
+const LARCH = { height: 17, crownRatio: 0.19, tier: 0.48, branches: 7, droop: 0.38, profile: 1.05, fullness: 0.62, hang: 0.65, roll: 0.6, lift: 0.18, bark: 'furrowed' as const };
+const LARCH_NEEDLES = new Color(0.13, 0.11, 0.025), LARCH_TIPS = new Color(0.4, 0.29, 0.05), LARCH_BARK = new Color(0.16, 0.08, 0.05);
 
-/** A default alpine set: spruce forest on slopes, larches near the tree line and on meadows, dwarf pines, boulders. */
+/**
+ * A default alpine set: spruce forest on slopes, larches near the tree line and on meadows, birch
+ * and sycamore maple on the valley floor and lower slopes, dwarf pines, boulders.
+ */
 export const ALPINE_SPECIES: SpeciesOptions[] = [
-  { name: 'spruce', kind: 'conifer', density: 260, altitude: [0, 560], altitudeFade: 50, maxSlope: 0.36, minSlope: 0.02, ground: 0.4, cluster: { scale: 260, coverage: 0.56, sharpness: 3 }, scale: [0.55, 1.25], spacing: 2.4, shape: { height: 19 } },
-  { name: 'larch', kind: 'conifer', density: 90, altitude: [330, 660], altitudeFade: 50, maxSlope: 0.36, minSlope: 0.02, ground: 0.45, cluster: { scale: 220, coverage: 0.55, sharpness: 2.5 }, scale: [0.6, 1.15], spacing: 2.6, shape: LARCH, needles: LARCH_NEEDLES, tips: LARCH_TIPS },
-  { name: 'meadow-larch', kind: 'conifer', density: 9, altitude: [0, 520], maxSlope: 0.2, ground: 0.6, cluster: { scale: 150, coverage: 0.7, sharpness: 2 }, scale: [0.7, 1.3], spacing: 6, shape: { ...LARCH, seed: 9 }, needles: LARCH_NEEDLES, tips: LARCH_TIPS, seed: 77 },
+  { name: 'spruce', kind: 'conifer', density: 260, altitude: [0, 560], altitudeFade: 50, maxSlope: 0.36, minSlope: 0.02, ground: 0.4, cluster: { scale: 260, coverage: 0.56, sharpness: 3 }, scale: [0.55, 1.25], spacing: 2.4, shape: { height: 19 },
+    tints: [new Color(0.78, 0.92, 0.85), new Color(1.1, 1.06, 0.86)] },
+  { name: 'larch', kind: 'conifer', density: 90, altitude: [330, 660], altitudeFade: 50, maxSlope: 0.36, minSlope: 0.02, ground: 0.45, cluster: { scale: 220, coverage: 0.55, sharpness: 2.5 }, scale: [0.6, 1.15], spacing: 2.6, shape: LARCH, needles: LARCH_NEEDLES, tips: LARCH_TIPS, bark: LARCH_BARK,
+    tints: [new Color(0.75, 0.95, 0.7), new Color(1.2, 1.0, 0.75)] },
+  { name: 'meadow-larch', kind: 'conifer', density: 9, altitude: [0, 520], maxSlope: 0.2, ground: 0.6, cluster: { scale: 150, coverage: 0.7, sharpness: 2 }, scale: [0.7, 1.3], spacing: 6, shape: { ...LARCH, seed: 9 }, needles: LARCH_NEEDLES, tips: LARCH_TIPS, bark: LARCH_BARK, seed: 77,
+    tints: [new Color(0.8, 0.95, 0.7), new Color(1.2, 1.0, 0.75)] },
+  { name: 'birch', kind: 'broadleaf', density: 26, altitude: [0, 430], altitudeFade: 40, maxSlope: 0.26, ground: 0.5, cluster: { scale: 170, coverage: 0.45, sharpness: 2.5 }, scale: [0.7, 1.2], spacing: 3.5, waterMargin: 0.8,
+    broadleaf: { height: 15, bole: 0.32, crownRatio: 0.2, limbs: 8, spread: 0.42, twigs: 4, leafSize: 1.4, weep: 0.55, shell: 170, bark: 'birch' },
+    bark: new Color(0.62, 0.6, 0.55), leaves: new Color(0.075, 0.15, 0.03), leavesAlt: new Color(0.32, 0.27, 0.04), tints: [new Color(0.85, 1.0, 0.8), new Color(1.25, 1.05, 0.7)], seed: 31 },
+  { name: 'maple', kind: 'broadleaf', density: 12, altitude: [0, 400], altitudeFade: 40, maxSlope: 0.3, ground: 0.45, cluster: { scale: 240, coverage: 0.5, sharpness: 2 }, scale: [0.75, 1.25], spacing: 5, waterMargin: 1.5,
+    broadleaf: { height: 16, bole: 0.27, crownRatio: 0.33, limbs: 6, spread: 0.72, twigs: 4, leafSize: 2.1, weep: 0.06, shell: 240, bark: 'smooth' },
+    bark: new Color(0.17, 0.16, 0.14), leaves: new Color(0.055, 0.12, 0.022), leavesAlt: new Color(0.2, 0.17, 0.03), tints: [new Color(0.85, 0.98, 0.85), new Color(1.15, 1.05, 0.8)], seed: 53 },
   { name: 'dwarf-pine', kind: 'shrub', density: 140, altitude: [280, 820], maxSlope: 0.42, ground: 0.35, cluster: { scale: 90, coverage: 0.5 }, scale: [0.6, 1.4], spacing: 1.4, impostor: false, cullDistance: 280, needles: new Color(0.03, 0.055, 0.02), tips: new Color(0.07, 0.1, 0.03) },
   { name: 'boulder', kind: 'rock', density: 22, maxSlope: 0.5, ground: 0.25, rockAffinity: 0.85, scale: [0.4, 2.6], spacing: 3, cullDistance: 700, waterMargin: -0.5 },
 ];
@@ -125,12 +141,20 @@ function run(w: Worker, job: JobIn, transfer: Transferable[] = []): Promise<Verd
   });
 }
 
-export class Verdant implements Effect {
+/** Settings fixed by generation (heightfield, CDLOD patch, layer textures): not changed by tier switches. */
+const GENERATION_KEYS = ['heightRes', 'erosionRes', 'droplets', 'patch', 'layerRes'] as const;
+
+export class Verdant implements Effect, QualityScalable {
   readonly name = 'verdant';
   enabled = true;
   readonly root = new Group();
-  readonly quality: Quality;
+  /** current tier (changes with setQualityTier) */
+  quality: Quality;
+  /** live settings object (shared by every subsystem; mutated in place by setQualityTier) */
   readonly settings: QualitySettings;
+  private readonly userSettings: Partial<QualitySettings>;
+  private readonly userBudget: { triangles?: number; instances?: number };
+  private renderer: WebGLRenderer | null = null;
   readonly shared = new SharedUniforms();
   readonly terrain: TerrainMesh;
   readonly grass: Grass | null;
@@ -150,6 +174,8 @@ export class Verdant implements Effect {
   };
   waterLevel: number;
   private time = 0;
+  private sunwardAuto: number | null = null;
+  private jitter = 0;
   private lastT = performance.now();
   private updatedFrame = -1;
   private frame = 0;
@@ -160,9 +186,11 @@ export class Verdant implements Effect {
   private constructor(data: TerrainData, opts: VerdantOptions, q: QualitySettings, quality: Quality) {
     this.quality = quality;
     this.settings = q;
+    this.userSettings = { ...opts.settings };
+    this.userBudget = { ...opts.budget };
     this.sun = opts.sun ?? null;
     this.waterLevel = opts.water === false || opts.water === undefined ? -1e6 : opts.water;
-    this.rules = { snowLine: 1e5, snowBlend: 40, rockSlope: 0.32, treeLine: 1e5, alpineRange: 300, ...opts.rules };
+    this.rules = { snowLine: 1e5, snowBlend: 40, rockSlope: 0.32, treeLine: 1e5, alpineRange: 300, snowAspect: 110, sunward: null, ...opts.rules };
     this.budget = { triangles: opts.budget?.triangles ?? Infinity, instances: opts.budget?.instances ?? q.maxInstances };
     this.shared.pcf = q.pcf;
     this.terrain = new TerrainMesh(data, this.shared, q);
@@ -174,7 +202,7 @@ export class Verdant implements Effect {
     }
     this.forest = opts.species === false ? null : new Forest(this.shared, q, this.terrain);
     if (this.forest) this.root.add(this.forest.group);
-    this.water = opts.water === false || opts.water === undefined ? null : new Water(this.shared, data.size, opts.water);
+    this.water = opts.water === false || opts.water === undefined ? null : new Water(this.shared, data.size, opts.water, this.terrain.uniforms);
     if (this.water) this.root.add(this.water.mesh);
     this.shadows = new Shadows(this.shared, q, this.terrain);
     this.root.name = 'verdant';
@@ -224,6 +252,7 @@ export class Verdant implements Effect {
       v.stats.generateMs = tr.ms;
       scene.add(v.root);
       const renderer = pipeline?.renderer ?? opts.renderer;
+      v.renderer = renderer ?? null;
       if (v.forest) {
         opts.onProgress?.('Scattering forests and rocks…');
         const species = opts.species === false ? [] : opts.species ?? ALPINE_SPECIES;
@@ -231,6 +260,7 @@ export class Verdant implements Effect {
         v.stats.scatterMs = sr.ms;
         species.forEach((s, i) => v.forest!.addSpecies(s, sr.scatter![i], i));
       }
+      if (v.forest) v.terrain.uniforms.vdForestTex.value = v.forest.canopyTexture();
       opts.onProgress?.('Synthesising ground materials…');
       const lr = await layersP;
       v.stats.layersMs = lr.ms;
@@ -280,6 +310,11 @@ export class Verdant implements Effect {
     const r = this.rules;
     (u.vdRulesA.value as Vector4).set(this.waterLevel, r.snowLine, r.snowBlend, r.rockSlope);
     (u.vdRulesB.value as Vector4).set(r.treeLine, r.alpineRange, 1024, 0);
+    if (r.sunward === null && (this.sunDirection.x !== 0 || this.sunDirection.z !== 0) && this.sunwardAuto === null) {
+      this.sunwardAuto = (Math.atan2(this.sunDirection.z, this.sunDirection.x) * 180) / Math.PI;
+    }
+    const sw = (((r.sunward ?? this.sunwardAuto ?? 90) * Math.PI) / 180);
+    (u.vdSnowAspect.value as Vector4).set(Math.cos(sw), Math.sin(sw), r.snowAspect, 0);
     const a = (this.wind.direction * Math.PI) / 180;
     (u.vdWind.value as Vector4).set(Math.cos(a), Math.sin(a), this.wind.strength, this.wind.gustiness);
     u.vdTime.value = this.time;
@@ -292,8 +327,13 @@ export class Verdant implements Effect {
   /** Per-frame CPU work: LOD selection, grass tiles, vegetation culling. Call before pipeline.render. */
   update(camera: Camera, dt?: number): void {
     const now = performance.now();
-    this.time += dt ?? Math.min((now - this.lastT) / 1000, 0.1);
+    const step = dt ?? Math.min((now - this.lastT) / 1000, 0.1);
+    this.time += step;
     this.lastT = now;
+    this.shared.u.vdTimeDelta.value = step;
+    this.jitter = (this.jitter + 0.6180339887) % 1;
+    this.shared.u.vdFrameJitter.value = this.jitter;
+    if (this.forest) this.forest.swaying = this.wind.strength > 0.001;
     this.lastCamera = camera;
     this.updatedFrame = this.frame;
     this.root.visible = this.enabled;
@@ -303,6 +343,12 @@ export class Verdant implements Effect {
     this.terrain.update(camera);
     this.grass?.update(camera);
     this.forest?.update(camera);
+    if (this.forest) {
+      // distant forest canopy on the terrain takes over where the impostors end
+      const d = this.settings.impostorDistance * this.forest.distanceScale;
+      const on = this.forest.enabled && this.forest.impostors;
+      (this.terrain.uniforms.vdForestP.value as Vector4).set(on ? d * 0.8 : 1e8, on ? d * 0.97 : 1e9, 0, 0);
+    }
     this.applyBudget();
     const s = this.stats;
     s.terrainPatches = this.terrain.patches;
@@ -327,6 +373,44 @@ export class Verdant implements Effect {
     if (f) f.distanceScale = step(f.distanceScale, Math.max(inst, tri), 0.3, 0.96);
     if (g) g.radiusScale = step(g.radiusScale, tri, 0.4, 0.97);
     t.lodScale = step(t.lodScale, tri, 0.5, 0.98);
+  }
+
+  /**
+   * Switch the quality tier at runtime (core `QualityScalable`: `pipeline.setQualityTier` and
+   * `pipeline.autoQuality()` call this; 'ultra' maps to 'high'). Grass density, LOD and fade
+   * distances, shadow maps, impostor resolution and shader switches follow the tier; the
+   * heightfield resolution, CDLOD patch size and layer textures stay as generated.
+   */
+  setQualityTier(tier: QualityTier | Quality): void {
+    const t: Quality = tier === 'ultra' ? 'high' : tier;
+    if (t === this.quality) return;
+    const q = this.settings;
+    const prev = { ...q };
+    const next: QualitySettings = { ...QUALITY[t], ...this.userSettings };
+    for (const k of GENERATION_KEYS) (next as unknown as Record<string, unknown>)[k] = q[k];
+    Object.assign(q, next);
+    this.quality = t;
+    this.shared.pcf = q.pcf;
+    if (this.userBudget.instances === undefined) this.budget.instances = q.maxInstances;
+    this.terrain.applyQuality();
+    this.grass?.applyQuality();
+    if (this.grass && prev.grassRadius !== q.grassRadius && this.grass.settings.radius === prev.grassRadius) this.grass.settings.radius = q.grassRadius;
+    this.shadows.applyQuality();
+    if (this.forest) {
+      this.forest.resize(q.maxInstances);
+      if (this.renderer && (prev.impostorRes !== q.impostorRes || prev.impostorFrames !== q.impostorFrames)) this.forest.bakeImpostors(this.renderer);
+      (this.forest.atlas.uniforms.vdImp.value as Vector4).y = q.impostorBlend ? 1 : 0;
+      this.forest.invalidate();
+    }
+    if (prev.pcf !== q.pcf) {
+      const mats = new Set<Material>();
+      const visit = (o: { material?: Material | Material[]; customDepthMaterial?: Material; userData: Record<string, unknown> }) => {
+        for (const m of [o.material, o.customDepthMaterial, o.userData.nextgenDepthMaterial as Material | undefined].flat()) if (m) mats.add(m);
+      };
+      this.root.traverse((o) => visit(o as never));
+      this.forest?.shadowScene.traverse((o) => visit(o as never));
+      for (const m of mats) m.needsUpdate = true;
+    }
   }
 
   // ---- Effect ---------------------------------------------------------------------------------

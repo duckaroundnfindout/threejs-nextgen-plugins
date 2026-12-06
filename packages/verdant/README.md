@@ -19,6 +19,7 @@ Demo: `apps/demo/verdant.html` ("Highland"). Query parameters:
 | `seed` | integer |
 | `tour` | `1` starts the fly-through |
 | `lumina`, `atmos`, `clouds`, `lens`, `grass`, `trees`, `shadows` | `0` turns that feature off |
+| `auto` | `1` runs `pipeline.autoQuality()` (`fps` target, default 60) |
 
 ## Quick start
 
@@ -26,7 +27,7 @@ Demo: `apps/demo/verdant.html` ("Highland"). Query parameters:
 import { Verdant, ALPINE_SPECIES } from '@threejs-nextgen/verdant';
 
 const verdant = await Verdant.create(pipeline, scene, {
-  quality: 'medium',                 // potato | low | medium | high (fixed at create)
+  quality: 'medium',                 // potato | low | medium | high (switchable: setQualityTier)
   seed: 7, size: 4096, water: 100,   // world size in metres, lake level or false
   terrain: { height: 1100, featureScale: 2400, valleys: [{ width: 1100, floor: 0.18, points: [[-1800, 1500, 190], [1700, -1800, 210]] }] },
   rules: { snowLine: 800, rockSlope: 0.3, treeLine: 520 },
@@ -79,22 +80,34 @@ updated in the Effect's `prepare`, so standalone use has no terrain/tree shadows
 - **Patches:** the quadtree is selected on the CPU. One instanced draw of an N×N patch carries `(x0, z0, size, level)` per instance.
 - **Geomorphing:** vertices morph odd → even grid positions and blend the height of mip L → L+1 over the last 18% of each range. Neighbouring levels match exactly at the boundary, so there are no cracks and no skirts.
 - **Height sampling:** heights are fetched with `texelFetch` and manual bilinear filtering from the mip atlas.
-- **Endless horizon:** mirrored addressing outside the world draws a 3×3 far ring of coarse nodes, giving a mountain horizon that never ends.
+- **Endless horizon:** a 3×3 far ring of coarse nodes. Beyond the edge the mirrored heights blend into a rotated, rescaled, taller copy (`vdFarRing`), so the ring no longer reads as a reflection; its normals come from those heights.
 - **Splat shader:**
   - Height-blended layers; triplanar rock on cliffs (medium/high).
   - Distance resampling: a second, larger and rotated scale is blended in with distance to hide tiling.
-  - Macro colour variation, flow/sediment darkening, shoreline wetness and snow.
+  - Cliffs: a second, finer rotated rock octave close up plus strata banding.
+  - Scree: bare alpine ground below cliffs shades as grey gravel.
+  - Snow by altitude, slope, concavity and aspect (`rules.snowAspect` m, `rules.sunward`).
+  - Shoreline wetness band with a slow swash.
 
 ### Grass
 
 - **Tiles:** 4 m tiles at 3 LOD densities, instanced. Blade positions follow the R2 low-discrepancy sequence, so each coarser tile is a prefix of the finer one. Per-blade rank thinning by distance is continuous, with width compensation, so there is no popping.
-- **Blades:** bend under the shared wind field, widen when seen edge-on, mix with dry tips, and show back-lit translucency. Flowers come from the same instances.
+- **Blades:** gather into clumps (0.5 m cells, fanning out, per-clump height and colour), bend under the shared wind field, widen when seen edge-on, show back-lit translucency. Dry straw patches and flower patches come from noise. Density: 110 blades/m² near the camera on high.
+- **Ground cover:** blades and terrain share `vdMeadow` (colour, dry patches), and the terrain takes that colour under and beyond the grass, so the far field matches the near field.
+
+### Quality tiers at runtime
+
+Verdant implements core's `QualityScalable`: `pipeline.setQualityTier(t)` / `pipeline.autoQuality()` (or `verdant.setQualityTier(t)`) switch grass density and segments, LOD/fade distances, shadow-map and horizon resolution, PCF, impostor atlas resolution (rebaked, ≈0.3 s) and the triplanar/two-scale shader paths. Heightfield resolution, CDLOD patch size and layer textures stay as generated. `ultra` maps to `high`.
 
 ### Forest
 
 - **Scatter (WASM):** a jittered grid with density, slope, altitude, snow, flow, sediment, water margin and cluster-noise rules, plus a 1 m occupancy grid shared across species. It is deterministic per seed.
-- **Trees:** conifers are V-folded branch cards with canvas-drawn needle textures. The LOD0/LOD1 meshes use alpha test and bent normals.
-- **Impostors:** hemi-octahedral impostors (6×6–8×8 frames, albedo + object-space normal) are baked at load into texture arrays, and are relit and frame-blended in the shader.
+- **Textures:** one canvas atlas per species: a tileable bark strip (scaly, furrowed, birch, smooth; repeated along the trunk with `fract` + `textureGrad`) and a needle spray or leaf cluster. Alpha is scaled by mip level so foliage keeps its coverage in the distance.
+- **Conifers** (`kind: 'conifer'`): bark trunk with flare, whorls plus internodal branches as drooping V-folded cards with random roll, hanging branchlet curtains (spruce), crossed leader. **Broadleaf** (`kind: 'broadleaf'`, birch and maple in `ALPINE_SPECIES`): bole, limbs and twigs as tapered tubes, leaf-cluster cards on the twigs and the crown shell. Crown-envelope normals, crown-depth AO in vertex colours, per-instance tint range (`tints`), thin-foliage transmission (`translucency`).
+- **Instancing:** 8 floats per instance in an interleaved buffer; the vertex shader builds the transform and wind. LOD0→LOD1→impostor crossfade with a screen-space dither over `fadeBand` metres (resolved by Lens TAA; hard switch on potato).
+- **Impostors:** hemi-octahedral (6×6–8×8 frames): albedo + depth, object-space normal + coverage. Quads are crown-wide, not sphere-wide (about half the fill). Depth moves the shading point into the crown for shadows and back-light; impostors sway and follow the CDLOD terrain level (no floating trees on coarse ridges).
+- **Distant forest:** a 16 m canopy-cover texture from the scatter shades the terrain beyond the impostor range and in the far ring.
+- **Motion vectors:** swaying tree meshes and grass provide `userData.nextgenVelocity` providers (wind evaluated at this and the previous frame's time) on medium/high.
 - **Culling:** frustum + distance culling per 64 m cell. The instance buffer is rebuilt per frame on the CPU (≈0.1 ms).
 - **Wind:** `vdWindAt` in `glsl.ts` drives grass, tree meshes and impostors, so gusts travel across all three together.
 
@@ -114,16 +127,13 @@ updated in the Effect's `prepare`, so standalone use has no terrain/tree shadows
 
 ## Measured (RTX 4090, Chrome/ANGLE GL headless, uncapped fps, 1920×1080)
 
-These are full Highland frames with Lumina, Atmos and Lens. Lens `quality` renders internally at 67%.
+These are full Highland frames with Lumina, Atmos and Lens (quality, internal resolution 67%). The GPU was shared with other jobs, so the numbers are noisy.
 
-| Scene / tier | fps | Frame ms | Notes |
-|---|---|---|---|
-| Meadow, high | 425 | 2.35 | 36 k blades, 34 k impostors, 1.05 M triangles total |
-| Meadow, high, Verdant off | 741 | 1.35 | so Verdant ≈ **1.0 ms** |
-| Meadow, high, forest off | 555 | 1.80 | |
-| Meadow, high, grass off | 435 | 2.30 | |
-| Valley overview, high | 355 | 2.8 | 42 k impostors |
-| Meadow, potato | 831 | 1.2 | 9 k blades, 3 k impostors, 149 k triangles |
+| Scene / tier | fps | Notes |
+|---|---|---|
+| Meadow, high | 375 | 96 k blades, 106 trees, 36 k impostors, 3.9 M triangles total |
+| Valley overview, high (1600×900) | 530–870 | 43 k impostors |
+| Meadow, potato | 948 | 9 k blades, 3 k impostors (no crossfade, no motion vectors) |
 
 Load (high, in the browser):
 - Heightfield 2048² with 768² erosion: **3.6 s** in the worker. Native release takes 1.6 s, so wasm32 without explicit SIMD is ≈2.2× slower.
@@ -141,12 +151,12 @@ The 120 fps (high) target is met by a wide margin on this GPU. The potato tier (
 
 - **SIMD and threads:** no explicit `simd128` paths; the hot loops (droplets) are scalar and sequential. Generation runs on one worker, so the main thread stays responsive, but load takes seconds on high.
 - **Impostor baking:** runs on the main thread (≈0.3 s hitch at load).
-- **Quality:** the tier, height resolution and species are fixed at `create`. Rules, wind, water level, grass and forest switches, and budgets are live.
-- **Far ring:** the far horizon ring is a mirror of the world, so repeats are visible from high altitude.
+- **Quality:** height resolution, patch size and species are fixed at `create`. The tier itself is live.
+- **Far ring:** it has no trees, only the canopy tint.
 - **Lumina:** terrain and vegetation are not in Lumina's voxel volume (`luminaIgnore`). They receive Lumina screen-space GI/AO but do not bounce light into its probes.
-- **Tree shapes:** trees are card-based conifers; broadleaf trees are not implemented. Close up, cards read as stylised layers. Shrubs and rocks are simple.
+- **Tree shapes:** card-based. Within a few metres the cards still read as flat sprays. Larches stay stylised. Shrubs and rocks are simple.
 - **Shadow coverage:**
   - The vegetation shadow covers a radius of 90–180 m. Beyond that, trees self-shade only through the terrain horizon map.
   - User objects do not cast onto terrain unless they use three's own shadow maps, which Lumina disables for its sun.
-- **Water:** an opaque shaded plane with screen-space reflections from Lumina. There is no refraction or shoreline foam.
-- **Atmos fog:** a large fog `falloff` can produce NaN/black frames when high above the valley. This is an Atmos `fogOD` overflow, and the demo uses `falloff = 0.0035`.
+- **Water:** opaque. The bed is shown with a refracted lookup of the terrain layers plus absorption; there is shoreline foam. Reflections come from Lumina SSR and the environment. Seen from very high up the lake outline looks blocky (not investigated).
+- **Velocity:** core's velocity pass does not alpha-test, so the cut-out areas of foliage cards write tree motion over the background (small, wind-scale error).

@@ -3,6 +3,7 @@
  * Lumina, under Atmos sky/clouds/fog, through Lens.
  * URL: ui=0 quality=potato|low|medium|high cam=meadow|shore|lake|valley|peaks pos=x,y,z tgt=x,y,z
  *      time=17.3 wind=0.35 seed=7 tour=1 lumina=0 atmos=0 clouds=0 lens=0 grass=0 trees=0 shadows=0
+ *      auto=1 (pipeline.autoQuality, fps=60 target)
  */
 import { Color } from 'three';
 import { NextGenPipeline } from '@threejs-nextgen/core';
@@ -35,8 +36,8 @@ const atmos = await Atmos.create(pipeline, scene, { quality: lq, preset: 'golden
 lumina.sun = atmos.sunLight;
 atmos.northOffset = 63; // sun sets down the valley axis
 atmos.timeOfDay = num('time', 17.3);
-// mountain-scale haze: thin, deep layer anchored at the valley floor
-atmos.fog.height = 100; atmos.fog.falloff = 0.0035; atmos.fog.density = 0.0001; atmos.fog.haze = 0.2;
+// mountain-scale haze: thin layer anchored at the valley floor
+atmos.fog.height = 100; atmos.fog.density = 0.0001; atmos.fog.haze = 0.2;
 atmos.clouds.coverage = 0.3;
 atmos.exposureBias = 0.25;
 if (!flag('atmos')) for (const k of ['clouds', 'cloudShadows', 'aerial', 'fog', 'shafts'] as const) atmos.features[k] = false;
@@ -191,6 +192,11 @@ const times: Array<[string, number]> = [['Afternoon', 15.5], ['Golden', 17.3], [
 pills('Time', times.map(([n, t]) => [n, () => { timeTarget = t; }]), times.findIndex(([, t]) => Math.abs(t - atmos.timeOfDay) < 0.05));
 const winds: Array<[string, number, number]> = [['Calm', 0.06, 0.2], ['Breeze', 0.35, 0.6], ['Gusty', 0.8, 0.9]];
 pills('Wind', winds.map(([n, s, g]) => [n, () => { verdant.wind.strength = s; verdant.wind.gustiness = g; }]), winds.findIndex(([, s]) => Math.abs(s - verdant.wind.strength) < 0.01));
+
+// quality tier at runtime: every QualityScalable (Verdant, Lumina, Atmos, Lens) follows the pipeline
+const tiers: Array<[string, Quality]> = [['Potato', 'potato'], ['Low', 'low'], ['Medium', 'medium'], ['High', 'high']];
+pills('Quality', tiers.map(([n, t]) => [n, () => { pipeline.autoQuality(false); pipeline.setQualityTier(t); }]), tiers.findIndex(([, t]) => t === quality));
+if (q.get('auto') === '1') pipeline.autoQuality({ targetFps: num('fps', 60) });
 
 const tmpA = [0, 0, 0], tmpB = [0, 0, 0];
 demo.start((dt) => {

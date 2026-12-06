@@ -7,7 +7,7 @@ use crate::noise::*;
 
 /// Distance from (px,py) to the segment a→b, and the parameter t along it (0..1).
 #[inline(always)]
-fn seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> (f32, f32) {
+pub(crate) fn seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> (f32, f32) {
     let (dx, dy) = (bx - ax, by - ay);
     let l2 = (dx * dx + dy * dy).max(1e-12);
     let t = clamp01(((px - ax) * dx + (py - ay) * dy) / l2);
@@ -275,6 +275,7 @@ pub fn corrugated(b: Band, p: &P, seed: u32) -> Mat {
         m.metal[i] = clamp01(metal);
         m.feat[i] = feat;
         m.wear[i] = field;
+        m.tint[i] = 1.0 - feat;
     }
     m.ao_radius = 2.0;
     m.ao_strength = 0.6;
@@ -565,6 +566,7 @@ pub fn gravel(b: Band, p: &P, seed: u32) -> Mat {
         let mut rough = 0.95 - dm * 0.15;
         let mut h = hs;
         let mut best = (0.0f32, 0u32, 0.0f32, 1.0f32);
+        let mut stone = 0.0f32;
         for (pp, cm, prob, ss) in layers {
             let pr = prob * clamp01(0.75 + low[i] * 0.8);
             let (top, id, cov) = stone_layer(u, v, pp, cm, pr, 0.32, 0.5, 0.35, 0.6, ss);
@@ -584,10 +586,12 @@ pub fn gravel(b: Band, p: &P, seed: u32) -> Mat {
             col = mix3(col, sc, vis);
             h = lerp(h, t, vis);
             rough = lerp(rough, lerp(0.55, 0.8, unit(hash(id ^ 3))), vis);
+            stone = vis;
         }
         m.set_rgb(i, col);
         m.h[i] = h;
         m.rough[i] = clamp01(rough);
+        m.tint[i] = stone; // color = stones, color2 = soil
     }
     m
 }
@@ -627,6 +631,7 @@ pub fn grass(b: Band, p: &P, seed: u32) -> Mat {
         let local_d = dens * clamp01(1.0 - smoothstep(0.15, 0.45, bare[i]) * 0.8);
         let dry_l = clamp01(dry + mid[i] * 0.5 + low[i] * 0.3);
         let mut top = h;
+        let mut veg = 0.0f32;
         // clover leaves (under the blades)
         if clover > 0.0 && mid[i] + low[i] * 0.5 > 0.3 - clover * 0.5 {
             let c = worley(u * p_cl as f32, v * p_cl as f32, p_cl, 0.9, s ^ 5);
@@ -637,6 +642,7 @@ pub fn grass(b: Band, p: &P, seed: u32) -> Mat {
                     top = lh;
                     col = scale3([0.045, 0.09, 0.025], 0.8 + unit(c.id) * 0.4 + k * 0.2);
                     rough = 0.6;
+                    veg = 1.0;
                 }
             }
         }
@@ -672,6 +678,7 @@ pub fn grass(b: Band, p: &P, seed: u32) -> Mat {
                             c = scale3(c, 0.7 + t * 0.6);
                             col = c;
                             rough = if isdry { 0.85 } else { 0.7 };
+                            veg = 1.0;
                         }
                     }
                 }
@@ -681,6 +688,7 @@ pub fn grass(b: Band, p: &P, seed: u32) -> Mat {
         m.set_rgb(i, col);
         m.h[i] = h;
         m.rough[i] = rough;
+        m.tint[i] = veg; // color = vegetation, color2 = soil
     }
     m
 }

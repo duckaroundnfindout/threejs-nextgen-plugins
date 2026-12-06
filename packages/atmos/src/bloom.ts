@@ -76,19 +76,31 @@ float fogOD(float y0, float dy, float dist) {
   float f = abs(x) > 1e-4 ? (1.0 - exp(-x)) / x : 1.0 - 0.5 * x;
   return base * dist * f;
 }
-// static + sliding lens droplets (cheap, procedural): returns uv offset and mask
-vec3 droplets(vec2 uv, float t) {
-  vec2 p = uv * uAspect * 7.0;
+// static + sliding lens droplets (cheap, procedural), two size classes: returns the uv offset of the
+// refracted image (a drop on the lens is a tiny inverting lens: it shows a flipped, blurred view of
+// the scene around it) and the coverage mask
+vec3 dropLayer(vec2 uv, float t, float cells, float seed, float slideP) {
+  vec2 p = uv * uAspect * cells;
   vec2 cell = floor(p);
   vec2 f = fract(p) - 0.5;
-  vec3 h = vec3(hash12(cell), hash12(cell + 17.3), hash12(cell + 41.1));
-  float life = fract(t * (0.05 + 0.1 * h.z) + h.x);
+  vec3 h = vec3(hash12(cell + seed), hash12(cell + 17.3 + seed), hash12(cell + 41.1 + seed));
+  float life = fract(t * (0.04 + 0.08 * h.z) + h.x);
   vec2 c = (h.xy - 0.5) * 0.6;
-  c.y -= life * life * 0.6 * step(0.7, h.z);       // some drops slide down
-  vec2 d = f - c;
-  float r = 0.07 + 0.08 * h.y;
-  float m = smoothstep(r, r * 0.75, length(d * vec2(1.0, 0.8))) * step(0.45, h.x) * (1.0 - life);
-  return vec3(d * m * 0.35 / 7.0, m);
+  float slide = step(slideP, h.z);
+  c.y -= life * life * 0.7 * slide;                   // some drops slide down
+  vec2 d = (f - c) * vec2(1.0, mix(1.0, 0.75, slide)); // sliding drops are elongated
+  float r = 0.07 + 0.09 * h.y;
+  float l = length(d);
+  float m = smoothstep(r, r * 0.8, l) * step(0.45, h.x) * (1.0 - life * life);
+  // inverted, magnified refraction: offset grows towards the rim (spherical cap)
+  float k = l / r;
+  vec2 off = -d / r * (0.6 + 0.8 * k * k) * r * 2.4 / cells;
+  return vec3(off * m, m);
+}
+vec3 droplets(vec2 uv, float t) {
+  vec3 a = dropLayer(uv, t, 6.0, 0.0, 0.65);
+  vec3 b = dropLayer(uv, t * 0.7, 15.0, 7.7, 0.85);
+  return a.z >= b.z ? a : b;
 }
 void main() {
   vec3 col = texture(tInput, vUv).rgb;
@@ -101,9 +113,12 @@ void main() {
   if (uDroplets > 0.0) {
     vec3 dr = droplets(vUv, uTime);
     if (dr.z > 0.001) {
-      vec3 refr = texture(tInput, vUv + dr.xy * 6.0).rgb;
-      vec3 blurred = texture(tBloom, vUv + dr.xy * 6.0).rgb / uLevels;
-      col = mix(col, mix(refr, blurred, 0.6) * 1.05, dr.z * uDroplets);
+      vec2 ruv = clamp(vUv + dr.xy, vec2(0.0), vec2(1.0));
+      vec3 refr = texture(tInput, ruv).rgb;
+      vec3 blurred = texture(tBloom, ruv).rgb / uLevels;
+      // drops are out of focus on the lens: mostly the blurred image, a darker meniscus at the rim
+      float rim = smoothstep(0.25, 0.0, dr.z) * step(0.001, dr.z);
+      col = mix(col, mix(refr, blurred, 0.7) * (1.08 - 0.5 * rim), dr.z * uDroplets);
     }
   }
   // regular bloom: energy-conserving lerp (Jimenez 2014). Fog glow (multiple scattering of bright

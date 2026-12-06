@@ -31,6 +31,8 @@ export class StrataAsset {
   /** @internal */
   readonly wasm: StrataWasm;
   private blob: ArrayBuffer | null;
+  private selCopy: ArrayBuffer | null = null;
+  private readonly selEnd: number;
   private refGeometry: BufferGeometry | null = null;
   private disposed = false;
 
@@ -41,6 +43,7 @@ export class StrataAsset {
     this.info = { ...info, buildMs: extra.buildMs ?? 0, cached: extra.cached ?? false };
     // runtime part -> wasm
     const selEnd = hdr[H.SEL_END];
+    this.selEnd = selEnd;
     const ptr = wasm.copyIn(new Uint8Array(blob, 0, selEnd));
     this.runtimeId = wasm.exports.rt_asset_load(ptr, selEnd);
     wasm.free(ptr, selEnd);
@@ -69,12 +72,21 @@ export class StrataAsset {
     return this.blob;
   }
 
+  /** @internal a fresh copy of the selection part `[0, SEL_END)` of the blob (for the selection worker). */
+  selectionData(): ArrayBuffer {
+    if (this.blob) return this.blob.slice(0, this.selEnd);
+    if (this.selCopy) return this.selCopy.slice(0);
+    throw new Error('strata: selection data unavailable');
+  }
+
   /**
    * Drop the CPU copy of vertex/index data once it has been uploaded to the GPU (saves ~33 bytes
    * per source triangle of JS memory). Afterwards `serialize()` and wireframe debug views are
    * unavailable.
    */
   releaseCpuData(): void {
+    // keep the (small) selection part: the asynchronous selection worker may still need it
+    if (this.blob && !this.selCopy) this.selCopy = this.blob.slice(0, this.selEnd);
     const free = function (this: BufferAttribute) {
       (this as unknown as { array: null }).array = null;
     };

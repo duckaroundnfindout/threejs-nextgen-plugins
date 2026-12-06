@@ -152,6 +152,11 @@ export class HordeCrowd {
    * colour-only-to-velocity draw per visible region and an 8-float upload per visible agent.
    */
   motionVectors = true;
+  /**
+   * Only LODs below this index write motion vectors (the rest count as static: camera motion
+   * only). Distant agents are a few pixels tall, so the potato tier limits this. Default 4 (all).
+   */
+  motionVectorLods = 4;
   simRate: number;
   substeps: number;
   readonly stats: CrowdStats;
@@ -160,6 +165,7 @@ export class HordeCrowd {
 
   private readonly wasm: HordeWasm;
   private readonly regions: Region[] = [];
+  private _shadowLods = 4;
   private planesPtr: number;
   private memBuffer: ArrayBuffer | SharedArrayBuffer | null = null;
   // cached views into wasm memory (re-created only when memory grows)
@@ -253,7 +259,7 @@ export class HordeCrowd {
           const mesh = new Mesh(g, part.material);
           mesh.name = `horde:${a.name}:${part.name}:lod${l}`;
           mesh.frustumCulled = false;
-          mesh.castShadow = a.castShadow[l];
+          mesh.castShadow = a.castShadow[l] && l < this._shadowLods;
           mesh.receiveShadow = true;
           mesh.visible = false;
           mesh.customDepthMaterial = part.depthMaterial;
@@ -551,7 +557,7 @@ export class HordeCrowd {
    * uploads this region's previous-frame records once per update and reports motion.
    */
   private velocityFor(r: Region): boolean {
-    if (!this.motionVectors || r.count === 0 || (!this.simulate && !this.animate)) return false;
+    if (!this.motionVectors || r.lod >= this.motionVectorLods || r.count === 0 || (!this.simulate && !this.animate)) return false;
     if (r.prevFrame !== this.updates) {
       r.prevFrame = this.updates;
       r.prevBuffer.clearUpdateRanges();
@@ -559,6 +565,20 @@ export class HordeCrowd {
       r.prevBuffer.needsUpdate = true;
     }
     return true;
+  }
+
+  /**
+   * Only LODs below this index cast shadows (on top of each archetype's own `castShadow`).
+   * Cuts shadow-map draws of distant agents; the potato / low tiers lower it. Default 4 (all).
+   */
+  get shadowLods(): number { return this._shadowLods; }
+  set shadowLods(n: number) {
+    if (n === this._shadowLods) return;
+    this._shadowLods = n;
+    for (const r of this.regions) {
+      const cast = this.archetypes[r.arch].castShadow[r.lod] && r.lod < n;
+      for (const m of r.meshes) m.castShadow = cast;
+    }
   }
 
   /** Ray (crowd-local or world; world when `world` is true) -> agent id or -1. */

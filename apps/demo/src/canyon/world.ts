@@ -11,6 +11,7 @@ import {
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { Track, ROAD_HALF, SHOULDER } from './track';
 import { Noise, rng, smoothstep, mix } from './noise';
+import { buildFlora } from './flora';
 
 export interface Segment { ax: number; az: number; bx: number; bz: number }
 export interface DecalSpec { type: string; position: [number, number, number]; size: number | [number, number]; rotation?: number; color?: string; opacity?: number }
@@ -55,6 +56,38 @@ export function buildWorld(track: Track, opts: { detail: number }): World {
   const rails: Segment[] = [];
   const L = track.length;
 
+  // ---------------------------------------------------------------- terrain colour
+  // sand -> red slickrock on plateaus and steep ground, pale wind-blown flats, dark desert-varnish
+  // gravel pavement, light dry washes, a compacted dusty verge with tyre spray along the road,
+  // wet dark sand + green along the river
+  const cc: [number, number, number] = [0, 0, 0];
+  const groundColor = (x: number, z: number, h: number, slope: number, out: [number, number, number]) => {
+    const d = Math.abs(track.dist(x, z)), rd = track.riverDist(x, z);
+    const v = 0.86 + 0.26 * noise.fbm2(x / 3, z / 3, 3);
+    const red = Math.max(smoothstep(12, 40, h), smoothstep(0.5, 1.2, slope));
+    let r = mix(0.56, 0.47, red), g = mix(0.38, 0.2, red), b = mix(0.22, 0.11, red);
+    // ochre / rose hue drift over hundreds of metres
+    const hue = noise.fbm2(x / 160 + 7, z / 160, 2);
+    r += 0.05 * hue; b -= 0.025 * hue;
+    const pale = smoothstep(0.2, 0.7, noise.fbm2(x / 60, z / 60, 3)) * (1 - red);
+    r = mix(r, 0.66, pale * 0.5); g = mix(g, 0.5, pale * 0.5); b = mix(b, 0.34, pale * 0.5);
+    // desert pavement: patches of dark varnished gravel
+    const varnish = smoothstep(0.1, 0.5, noise.fbm2(x / 24 + 3, z / 24 - 5, 3)) * (1 - red * 0.7) * smoothstep(SHOULDER + 2, SHOULDER + 10, d);
+    r = mix(r, 0.34, varnish * 0.55); g = mix(g, 0.25, varnish * 0.55); b = mix(b, 0.17, varnish * 0.55);
+    // dry washes: thin meandering bands of fine pale sand
+    const wash = 1 - smoothstep(0.0, 0.07, Math.abs(noise.fbm2(x / 90 - 11, z / 90 + 4, 3)));
+    r = mix(r, 0.7, wash * 0.45 * (1 - red)); g = mix(g, 0.56, wash * 0.45 * (1 - red)); b = mix(b, 0.4, wash * 0.45 * (1 - red));
+    // the verge: compacted pale dust, mottled with dark gravel spray thrown off the tyres
+    const verge = 1 - smoothstep(SHOULDER - 0.5, SHOULDER + 6 + 3 * noise.n2(x / 13, z / 13), d);
+    const spray = smoothstep(0.0, 0.5, noise.fbm2(x / 2.2, z / 2.2, 2)) * (1 - smoothstep(SHOULDER, SHOULDER + 3.5, d));
+    r = mix(r, 0.64, verge * 0.55); g = mix(g, 0.52, verge * 0.55); b = mix(b, 0.38, verge * 0.55);
+    r = mix(r, 0.38, spray * 0.4); g = mix(g, 0.31, spray * 0.4); b = mix(b, 0.24, spray * 0.4);
+    const wet = 1 - smoothstep(6, 13, rd), green = smoothstep(9, 13, rd) * (1 - smoothstep(13, 22, rd)) * smoothstep(-0.2, 0.4, noise.n2(x / 4, z / 4));
+    r = mix(r, 0.2, wet * 0.7); g = mix(g, 0.15, wet * 0.7); b = mix(b, 0.1, wet * 0.7);
+    r = mix(r, 0.17, green * 0.6); g = mix(g, 0.21, green * 0.6); b = mix(b, 0.08, green * 0.6);
+    out[0] = r * v; out[1] = g * v; out[2] = b * v;
+  };
+
   // ---------------------------------------------------------------- terrain
   const ax = axis(430, 3.2 / Math.sqrt(opts.detail), 3200), az = axis(780, 3.2 / Math.sqrt(opts.detail), 3200);
   const nx = ax.length, nz = az.length;
@@ -67,19 +100,8 @@ export function buildWorld(track: Track, opts: { detail: number }): World {
     const hx = H[j * nx + Math.min(nx - 1, i + 1)] - H[j * nx + Math.max(0, i - 1)], hz = H[Math.min(nz - 1, j + 1) * nx + i] - H[Math.max(0, j - 1) * nx + i];
     const dx = ax[Math.min(nx - 1, i + 1)] - ax[Math.max(0, i - 1)], dz = az[Math.min(nz - 1, j + 1)] - az[Math.max(0, j - 1)];
     const slope = Math.hypot(hx / dx, hz / dz);
-    const d = Math.abs(track.dist(x, z)), rd = track.riverDist(x, z);
-    // sand -> red slickrock on the plateaus and steep ground; wet dark sand + green along the river
-    const v = 0.85 + 0.3 * noise.fbm2(x / 3, z / 3, 3);
-    const red = Math.max(smoothstep(12, 40, h), smoothstep(0.5, 1.2, slope));
-    let r = mix(0.52, 0.46, red), g = mix(0.34, 0.2, red), b = mix(0.2, 0.11, red);
-    const pale = smoothstep(0.2, 0.7, noise.fbm2(x / 60, z / 60, 3)) * (1 - red);
-    r = mix(r, 0.62, pale * 0.5); g = mix(g, 0.46, pale * 0.5); b = mix(b, 0.3, pale * 0.5);
-    const gravel = 1 - smoothstep(SHOULDER, SHOULDER + 5, d);
-    r = mix(r, 0.36, gravel * 0.6); g = mix(g, 0.28, gravel * 0.6); b = mix(b, 0.2, gravel * 0.6);
-    const wet = 1 - smoothstep(6, 13, rd), green = smoothstep(9, 13, rd) * (1 - smoothstep(13, 22, rd)) * smoothstep(-0.2, 0.4, noise.n2(x / 4, z / 4));
-    r = mix(r, 0.2, wet * 0.7); g = mix(g, 0.15, wet * 0.7); b = mix(b, 0.1, wet * 0.7);
-    r = mix(r, 0.17, green * 0.6); g = mix(g, 0.21, green * 0.6); b = mix(b, 0.08, green * 0.6);
-    col[k * 3] = r * v; col[k * 3 + 1] = g * v; col[k * 3 + 2] = b * v;
+    groundColor(x, z, h, slope, cc);
+    col[k * 3] = cc[0]; col[k * 3 + 1] = cc[1]; col[k * 3 + 2] = cc[2];
   }
   const gridIndex = (nx: number, nz: number, keep?: (a: number, b: number, c: number) => boolean) => {
     const idx: number[] = [];
@@ -152,16 +174,40 @@ export function buildWorld(track: Track, opts: { detail: number }): World {
   road.name = 'road'; road.receiveShadow = true;
   group.add(road);
   patinaTargets.push([road, 'asphalt', { projection: 'top', wear: 0.75, scale: 1 }]);
-  const shoulderMat = new MeshStandardMaterial({ color: 0x8a6a4e, roughness: 0.95, name: 'shoulder' });
-  const shoulderGeo = mergeGeometries([
-    ribbon(() => ROAD_HALF, (s) => SHOULDER + pullW(s), -0.02, 8),
-    ribbon(() => -SHOULDER, () => -ROAD_HALF, -0.02, 8),
-  ]);
-  const shoulder = new Mesh(shoulderGeo, shoulderMat);
+  // gravel shoulders: several columns across, coloured so the asphalt edge is dark grit and the
+  // outer edge melts into the dusty verge of the terrain (no hard seam)
+  const shoulderRibbon = (side: number) => {
+    const P: number[] = [], C: number[] = [], U: number[] = [], I: number[] = [];
+    const cols = [0, 0.18, 0.45, 0.75, 1], nc = cols.length;
+    for (let i = 0; i <= N; i++) {
+      const sm = track.samples[i % N], s = i * track.step;
+      const rx = -sm.tz * track.outSign, rz = sm.tx * track.outSign;
+      const a = ROAD_HALF, b = SHOULDER + (side > 0 ? pullW(s) : 0);
+      for (const u of cols) {
+        const o = side * (a + (b - a) * u), x = sm.x + rx * o, z = sm.z + rz * o;
+        P.push(x, -0.02, z); U.push(s / 8, u);
+        groundColor(x, z, -0.05, 0, cc);
+        const grit = 0.5 + 0.5 * noise.fbm2(x / 1.7, z / 1.7, 2), tyre = Math.exp(-(((u - 0.35) / 0.18) ** 2)) * smoothstep(0, 0.6, noise.n2(s / 23, side * 3));
+        // gravel colour, darker with tyre-polished ruts where cars pull over
+        let r = mix(0.4, 0.5, grit), g = mix(0.33, 0.4, grit), bb = mix(0.26, 0.3, grit);
+        r *= 1 - 0.25 * tyre; g *= 1 - 0.25 * tyre; bb *= 1 - 0.22 * tyre;
+        const t = smoothstep(0.35, 1, u);
+        C.push(mix(r, cc[0], t), mix(g, cc[1], t), mix(bb, cc[2], t));
+      }
+      if (i < N) for (let c = 0; c < nc - 1; c++) { const k = i * nc + c; I.push(k, k + nc, k + 1, k + 1, k + nc, k + nc + 1); }
+    }
+    const g = new BufferGeometry();
+    g.setAttribute('position', new Float32BufferAttribute(P, 3)); g.setAttribute('color', new Float32BufferAttribute(C, 3)); g.setAttribute('uv', new Float32BufferAttribute(U, 2));
+    g.setIndex(I); g.computeVertexNormals();
+    if (g.getAttribute('normal').getY(0) < 0) { for (let k = 0; k < I.length; k += 3) [I[k + 1], I[k + 2]] = [I[k + 2], I[k + 1]]; g.setIndex(I); g.computeVertexNormals(); }
+    return g;
+  };
+  const shoulderMat = new MeshStandardMaterial({ vertexColors: true, roughness: 0.95, name: 'shoulder' });
+  const shoulder = new Mesh(mergeGeometries([shoulderRibbon(1), shoulderRibbon(-1)]), shoulderMat);
   shoulder.name = 'shoulder'; shoulder.receiveShadow = true;
   group.add(shoulder);
   // (not 'gravel': its colorA is black, so any `color` tint divides by ~0 and blows out)
-  patinaTargets.push([shoulder, 'concrete', { projection: 'top', color: '#9c8064', scale: 0.6, wear: 0.7, roughness: 1.2 }]);
+  patinaTargets.push([shoulder, 'concrete', { projection: 'top', color: '#ffffff', scale: 0.6, wear: 0.7, roughness: 1.25 }]);
   // ribbons are thin: Lumina sees the ground under them
   road.userData.luminaIgnore = true; shoulder.userData.luminaIgnore = true;
 
@@ -186,16 +232,36 @@ export function buildWorld(track: Track, opts: { detail: number }): World {
     else if (Math.floor(s / 7) % 2 === 0) markLine(0, '#d9a522', 3, 4, 0.12, s, s + 7);
   }
   // cracks, patches, tyre marks and oil
-  for (let i = 0; i < 140; i++) {
+  for (let i = 0; i < 520; i++) {
     const s = rand() * L, { p, t, out } = F(s), rot = Math.atan2(-t.z, t.x);
     const o = (rand() - 0.5) * 2 * (ROAD_HALF - 0.6);
     const r = rand();
     const position: [number, number, number] = [p.x + out.x * o, 0, p.z + out.z * o];
-    if (r < 0.45) decals.push({ type: rand() < 0.5 ? 'crackLong' : 'crack', position, size: [3 + rand() * 5, 0.8 + rand()], rotation: rot + (rand() - 0.5) * 0.6 });
-    else if (r < 0.52) decals.push({ type: 'patch', position, size: [1.2 + rand() * 1.5, 0.8 + rand() * 0.8], rotation: rot + (rand() - 0.5) * 0.3, opacity: 0.6 });
-    else if (r < 0.62) decals.push({ type: 'stain', position, size: 1 + rand() * 2, rotation: rand() * 6 });
-    else if (r < 0.85) decals.push({ type: 'tyre', position: [p.x + out.x * (rand() < 0.5 ? 1.9 : -1.9), 0, p.z + out.z * 1.9], size: [6 + rand() * 10, 0.5], rotation: rot + (rand() - 0.5) * 0.15 });
-    else decals.push({ type: 'oil', position, size: 0.8 + rand() * 1.2, rotation: rand() * 6 });
+    const wheel = (rand() < 0.5 ? 1 : -1) * (rand() < 0.5 ? 1.0 : 2.7);
+    if (r < 0.4) decals.push({ type: rand() < 0.5 ? 'crackLong' : 'crack', position, size: [2 + rand() * 4, 0.6 + rand() * 0.6], rotation: rot + (rand() - 0.5) * 0.6, opacity: 0.35 + rand() * 0.3 });
+    else if (r < 0.52) {
+      // patched asphalt: darker fresh rectangles over old repairs, a lane wide at most
+      const lane = (rand() < 0.5 ? 1 : -1) * 1.85;
+      decals.push({ type: 'patch', position: [p.x + out.x * lane, 0, p.z + out.z * lane], size: [1.5 + rand() * 5, 1.2 + rand() * 2], rotation: rot + (rand() - 0.5) * 0.06, opacity: 0.75 + rand() * 0.25 });
+    } else if (r < 0.6) decals.push({ type: 'stain', position, size: 1 + rand() * 2, rotation: rand() * 6 });
+    else if (r < 0.88) decals.push({ type: 'tyre', position: [p.x + out.x * wheel, 0, p.z + out.z * wheel], size: [6 + rand() * 14, 0.45], rotation: rot + (rand() - 0.5) * 0.08, opacity: 0.5 + rand() * 0.4 });
+    else decals.push({ type: 'oil', position: [p.x + out.x * wheel * 0.3, 0, p.z + out.z * wheel * 0.3], size: 0.8 + rand() * 1.2, rotation: rand() * 6 });
+  }
+  // tar-sealed longitudinal joints and edge cracks
+  for (let s = 0; s < L; s += 9 + rand() * 30) {
+    const { p, t, out } = F(s), rot = Math.atan2(-t.z, t.x);
+    const o = rand() < 0.5 ? (rand() - 0.5) * 0.4 : (rand() < 0.5 ? 1 : -1) * (ROAD_HALF - 0.5 - rand() * 0.3);
+    decals.push({ type: 'crackLong', position: [p.x + out.x * o, 0, p.z + out.z * o], size: [6 + rand() * 8, 0.6], rotation: rot + (rand() - 0.5) * 0.05, opacity: 0.55 });
+  }
+  // sand blown onto the asphalt edge, and tyre tracks where cars pulled onto the shoulder
+  for (let s = 0; s < L; s += 6 + rand() * 18) {
+    const { p, t, out } = F(s), rot = Math.atan2(-t.z, t.x), side = rand() < 0.5 ? 1 : -1;
+    const o = side * (ROAD_HALF - 0.15 + rand() * 0.3);
+    decals.push({ type: 'stain', position: [p.x + out.x * o, 0, p.z + out.z * o], size: [4 + rand() * 7, 0.9 + rand() * 1.4], rotation: rot + (rand() - 0.5) * 0.1, color: '#b89270', opacity: 0.55 + rand() * 0.35 });
+    if (rand() < 0.3) {
+      const o2 = side * (ROAD_HALF + 1 + rand() * 1.2);
+      decals.push({ type: 'tyre', position: [p.x + out.x * o2, 0, p.z + out.z * o2], size: [8 + rand() * 10, 0.5], rotation: rot + side * (rand() - 0.3) * 0.15, color: '#5a4636', opacity: 0.5 });
+    }
   }
 
   // ---------------------------------------------------------------- guard rails (outside of tight curves, both sides of the bridge)
@@ -482,67 +548,8 @@ export function buildWorld(track: Track, opts: { detail: number }): World {
     group.add(g);
   }
 
-  // ---------------------------------------------------------------- vegetation (instanced): sage / creosote shrubs, riparian brush, columnar cacti
-  {
-    const shrubGeo = (() => {
-      const parts: BufferGeometry[] = [];
-      const r = rng(9);
-      for (let i = 0; i < 7; i++) {
-        const g = new IcosahedronGeometry(0.35 + r() * 0.25, 1);
-        const p = g.getAttribute('position');
-        for (let k = 0; k < p.count; k++) p.setXYZ(k, p.getX(k) * (1 + (r() - 0.5) * 0.5), p.getY(k) * 0.75 * (1 + (r() - 0.5) * 0.5), p.getZ(k) * (1 + (r() - 0.5) * 0.5));
-        g.translate((r() - 0.5) * 0.8, 0.25 + r() * 0.35, (r() - 0.5) * 0.8);
-        parts.push(g.index ? g.toNonIndexed() : g);
-      }
-      const g = mergeGeometries(parts); g.computeVertexNormals(); return g;
-    })();
-    const cactusGeo = (() => {
-      const parts: BufferGeometry[] = [];
-      const trunk = new CylinderGeometry(0.22, 0.26, 4.2, 12, 6); trunk.translate(0, 2.1, 0); parts.push(trunk);
-      const top = new IcosahedronGeometry(0.22, 2); top.scale(1, 0.8, 1); top.translate(0, 4.2, 0); parts.push(top);
-      for (const [a, h, up] of [[0.3, 1.8, 1.4], [3.4, 2.3, 1.1]] as const) {
-        const arm = new CylinderGeometry(0.15, 0.17, 0.7, 10); arm.rotateZ(Math.PI / 2); arm.translate(0.45, h, 0);
-        const rise = new CylinderGeometry(0.15, 0.16, up, 10); rise.translate(0.78, h + up / 2, 0);
-        const cap = new IcosahedronGeometry(0.15, 2); cap.translate(0.78, h + up, 0);
-        for (const g of [arm, rise, cap]) { g.rotateY(a); parts.push(g); }
-      }
-      const g = mergeGeometries(parts.map((p) => (p.index ? p.toNonIndexed() : p))); g.computeVertexNormals();
-      // ribs
-      const p = g.getAttribute('position');
-      for (let k = 0; k < p.count; k++) { const x = p.getX(k), z = p.getZ(k), ang = Math.atan2(z, x), f = 1 + 0.06 * Math.cos(ang * 12); p.setX(k, x * f); p.setZ(k, z * f); }
-      g.computeVertexNormals();
-      return g;
-    })();
-    const sage = new MeshStandardMaterial({ color: 0x6f7552, roughness: 0.95, name: 'shrub' });
-    const brush = new MeshStandardMaterial({ color: 0x4f5a2a, roughness: 0.9, name: 'brush' });
-    const cactusMat = new MeshStandardMaterial({ color: 0x4d6236, roughness: 0.7, name: 'cactus' });
-    const place = (count: number, accept: (x: number, z: number, h: number) => boolean, range: number) => {
-      const out: Matrix4[] = [];
-      let tries = 0;
-      while (out.length < count && tries++ < count * 30) {
-        const sm = track.samples[Math.floor(rand() * N)];
-        const d = (rand() < 0.5 ? -1 : 1) * (SHOULDER + 2 + rand() * range);
-        const x = sm.x - sm.tz * track.outSign * d + (rand() - 0.5) * 6, z = sm.z + sm.tx * track.outSign * d + (rand() - 0.5) * 6;
-        const h = track.height(x, z);
-        if (!accept(x, z, h)) continue;
-        const sc = 0.6 + rand() * 0.9;
-        out.push(new Matrix4().compose(new Vector3(x, h - 0.05, z), new Quaternion().setFromAxisAngle(UP, rand() * 6.28), new Vector3(sc, sc * (0.8 + rand() * 0.4), sc)));
-      }
-      return out;
-    };
-    const flat = (x: number, z: number) => Math.abs(track.height(x + 1.5, z) - track.height(x - 1.5, z)) + Math.abs(track.height(x, z + 1.5) - track.height(x, z - 1.5)) < 1.2;
-    const sets: Array<[BufferGeometry, Material, Matrix4[]]> = [
-      [shrubGeo, sage, place(Math.round(1400 * opts.detail), (x, z, h) => h < 12 && flat(x, z) && track.riverDist(x, z) > 9 && Math.abs(track.dist(x, z)) > SHOULDER + 1, 60)],
-      [shrubGeo, brush, place(Math.round(260 * opts.detail), (x, z, h) => h < 2 && track.riverDist(x, z) > 8 && track.riverDist(x, z) < 17 && Math.abs(track.dist(x, z)) > SHOULDER + 1, 40)],
-      [cactusGeo, cactusMat, place(Math.round(70 * opts.detail), (x, z, h) => h < 8 && flat(x, z) && track.narrows(x, z) < 0.4 && track.riverDist(x, z) > 14 && Math.abs(track.dist(x, z)) > SHOULDER + 3, 50)],
-    ];
-    for (const [g, m, list] of sets) {
-      const im = new InstancedMesh(g, m, list.length);
-      list.forEach((mm, i) => im.setMatrixAt(i, mm));
-      im.castShadow = true; im.receiveShadow = true; im.userData.luminaIgnore = true;
-      group.add(im);
-    }
-  }
+  // ---------------------------------------------------------------- vegetation (see flora.ts)
+  group.add(buildFlora(track, { detail: opts.detail }).group);
 
   const waterMat = water.material as MeshStandardMaterial;
   return {

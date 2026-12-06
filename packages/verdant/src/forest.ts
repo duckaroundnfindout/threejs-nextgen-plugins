@@ -1,19 +1,31 @@
 /**
  * Scattered vegetation and rocks: per-species instance data (placed in WASM, sorted by 64 m
- * cells), per-frame cell culling + distance LOD into InstancedMeshes (LOD0, LOD1) and a single
+ * cells), per-frame cell culling + distance LOD into instanced draws (LOD0, LOD1) and a single
  * impostor draw, plus a separate caster set for the vegetation shadow map.
+ *
+ * Instances are 8 floats (x, y, z, scale, rotY, normal x, normal z, layer + rand) in an
+ * InstancedInterleavedBuffer; the vertex shader builds the transform, applies the wind and the
+ * per-instance tint. LOD changes crossfade with a screen-space dither over a distance band (the
+ * instance is drawn by both LODs in the band; TAA resolves the dither). Swaying tree meshes supply
+ * their own motion vectors to the core velocity buffer (`userData.nextgenVelocity`).
  */
 import {
+  BufferAttribute,
   Color,
+  DataTexture,
+  LinearFilter,
+  LinearMipmapLinearFilter,
+  MirroredRepeatWrapping,
+  RGBAFormat,
+  UnsignedByteType,
   DoubleSide,
   DynamicDrawUsage,
+  FrontSide,
   Frustum,
   Group,
   InstancedBufferGeometry,
   InstancedInterleavedBuffer,
-  InstancedMesh,
   InterleavedBufferAttribute,
-  BufferAttribute,
   Matrix4,
   Mesh,
   MeshDepthMaterial,
@@ -25,22 +37,38 @@ import {
   type BufferGeometry,
   type Camera,
   type IUniform,
-  type Texture,
+  type Material,
   type WebGLRenderer,
 } from 'three';
+import type { VelocityProvider } from '@threejs-nextgen/core';
 import { patchMaterial, type QualitySettings, type SharedUniforms } from './shared';
-import { branchTexture, buildConifer, buildRock, buildShrub, finish, type BuiltSpecies, type ConiferShape } from './species';
+import { VD_COMMON } from './glsl';
+import {
+  BARK_V, broadleafTexture, buildBroadleaf, buildConifer, buildRock, buildShrub, coniferTexture, finish,
+  type BroadleafShape, type BuiltSpecies, type ConiferShape,
+} from './species';
 import { ImpostorAtlas } from './impostor';
 import type { TerrainMesh } from './terrain';
 
 export interface SpeciesOptions {
   name: string;
-  kind: 'conifer' | 'shrub' | 'rock';
+  kind: 'conifer' | 'broadleaf' | 'shrub' | 'rock';
   /** conifer shape overrides */
   shape?: Partial<ConiferShape>;
-  /** foliage colours (linear) */
+  /** broadleaf shape overrides */
+  broadleaf?: Partial<BroadleafShape>;
+  /** foliage colours (linear): conifer needles and new-growth tips */
   needles?: Color | string;
   tips?: Color | string;
+  /** broadleaf leaf colours (linear) */
+  leaves?: Color | string;
+  leavesAlt?: Color | string;
+  /** bark colour (linear) */
+  bark?: Color | string;
+  /** back-lit foliage transmission (default 1 broadleaf, 0.35 needles) */
+  translucency?: number;
+  /** per-instance foliage tint range (multipliers, linear) */
+  tints?: [Color | string, Color | string];
   /** instances per hectare where all rules pass */
   density: number;
   /** [min, max] altitude in metres, faded over `altitudeFade` */
@@ -77,48 +105,105 @@ export interface SpeciesOptions {
 }
 
 const DEFAULT_SHAPE: ConiferShape = {
-  height: 18, crownBase: 0.12, crownRatio: 0.24, tier: 0.55, branches: 7, droop: 0.35, profile: 0.95,
-  trunk: new Color(0.11, 0.075, 0.05), needles: new Color(0.035, 0.075, 0.035), tips: new Color(0.11, 0.19, 0.06), fullness: 0.75, seed: 1,
+  height: 18, crownBase: 0.1, crownRatio: 0.22, tier: 0.5, branches: 8, droop: 0.45, profile: 0.95,
+  trunk: new Color(0.13, 0.08, 0.055), needles: new Color(0.035, 0.075, 0.035), tips: new Color(0.11, 0.19, 0.065), fullness: 0.8,
+  hang: 0.9, roll: 0.55, lift: 0.12, bark: 'scaly', seed: 1,
+};
+const DEFAULT_BROADLEAF: BroadleafShape = {
+  height: 14, bole: 0.3, crownRatio: 0.3, limbs: 6, spread: 0.65, twigs: 4, leafSize: 1.5, weep: 0.1, shell: 110,
+  trunk: new Color(0.2, 0.18, 0.16), leaves: new Color(0.07, 0.15, 0.03), leavesAlt: new Color(0.2, 0.22, 0.05), bark: 'smooth', seed: 1,
 };
 
 const TREE_VERT_PARS = /* glsl */ `
-uniform vec4 vdTree;   // height, sway, flutter, 0
+attribute vec4 vdT0;   // x, y, z, scale
+attribute vec4 vdT1;   // rotY, normal x, normal z, layer + rand
+uniform vec4 vdTree;   // height, sway, flutter, align
+uniform vec4 vdTree2;  // sink (m per unit scale), translucency, 0, 0
+uniform vec3 vdTintA;
+uniform vec3 vdTintB;
+uniform vec4 vdFade;   // in start, in end, out start, out end (camera distance to the base)
 varying vec3 vdWp;
 varying float vdAbove;
-`;
-const TREE_VERT = /* glsl */ `
-vec3 transformed = vec3(position);
-{
-  vec3 ip = instanceMatrix[3].xyz;
-  float hk = clamp(position.y / vdTree.x, 0.0, 1.5);
-  vec2 w = vdWindAt(ip.xz, fract(ip.x * 0.137 + ip.z * 0.071));
-  vec2 sway = w * hk * hk * vdTree.x * 0.035 * vdTree.y;
+varying vec3 vdTintV;
+varying float vdFadeIn;
+varying float vdFadeOut;
+vec3 vdTP; vec3 vdTN;
+mat3 vdTreeBasis() {
+  float c = cos(vdT1.x), s = sin(vdT1.x);
+  vec3 f = vec3(c, 0.0, -s);
+  vec3 u = vec3(0.0, 1.0, 0.0);
+  if (vdTree.w > 0.0) {
+    vec2 n = vdT1.yz * vdTree.w;
+    u = normalize(vec3(n.x, sqrt(max(0.0, 1.0 - dot(n, n))), n.y));
+    f = normalize(f - u * dot(f, u));
+  }
+  return mat3(f, u, cross(f, u));
+}
+vec3 vdTreeWorld(vec3 p, mat3 B) {
+  vec3 ip = vdT0.xyz;
+  float sc = vdT0.w;
+  vec3 w = ip + B * (p * sc);
+  w.y -= vdTree2.x * sc;
+  float hk = clamp(p.y / vdTree.x, 0.0, 1.5);
+  vec2 wnd = vdWindAt(ip.xz, fract(ip.x * 0.137 + ip.z * 0.071));
+  vec2 sway = wnd * hk * hk * vdTree.x * sc * 0.035 * vdTree.y;
 #ifdef VD_FLUTTER
-  float fl = sin(vdTime * 5.5 + dot(position, vec3(3.1, 2.3, 1.7)) + ip.x * 0.7) * uv.x * 0.07 * vdTree.z * (0.2 + vdWind.z);
+  float fl = sin((vdTime + vdTimeShift) * 5.5 + dot(p, vec3(3.1, 2.3, 1.7)) + ip.x * 0.7) * min(uv.x, 1.0) * 0.07 * vdTree.z * (0.2 + vdWind.z) * step(uv.y, 1.0) * sc;
 #else
   float fl = 0.0;
 #endif
-  vec3 wd = vec3(sway.x + fl * 0.3, -0.2 * length(sway) * hk + fl, sway.y + fl * 0.3);
-  float s2 = dot(instanceMatrix[0].xyz, instanceMatrix[0].xyz);
-  transformed += transpose(mat3(instanceMatrix)) * wd / s2;
+  return w + vec3(sway.x + fl * 0.3, -0.2 * length(sway) * hk + fl, sway.y + fl * 0.3);
+}
+void vdTreeCompute() {
+  mat3 B = vdTreeBasis();
+  vdTP = vdTreeWorld(position, B);
+  vdTN = B * normal;
+  float rnd = fract(vdT1.w) / 0.98;
+  vdTintV = mix(vdTintA, vdTintB, rnd) * (0.9 + 0.2 * fract(rnd * 7.31));
+  float d = distance(cameraPosition, vdT0.xyz);
+  vdFadeIn = 1.0 - smoothstep(vdFade.x, vdFade.y, d);
+  vdFadeOut = 1.0 - smoothstep(vdFade.z, vdFade.w, d);
 }
 `;
-const TREE_WP = /* glsl */ `
-vdWp = (modelMatrix * instanceMatrix * vec4(transformed, 1.0)).xyz;
-vdAbove = vdWp.y - instanceMatrix[3].y;
-`;
+const TREE_WP = 'vdWp = vdTP;\nvdAbove = vdTP.y - vdT0.y;';
 const TREE_FRAG_PARS = /* glsl */ `
 varying vec3 vdWp;
 varying float vdAbove;
+varying vec3 vdTintV;
+varying float vdFadeIn;
+varying float vdFadeOut;
 uniform vec4 vdTree;
+uniform vec4 vdTree2;
+float vdBarkF = 0.0;
+void vdDither() {
+  float xi = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))) + vdFrameJitter);
+  if (xi < vdFadeIn || xi >= vdFadeOut) discard;
+}
+`;
+const BV = BARK_V + 0.01, BS = 0.98 - BARK_V;
+/** map_fragment for the species atlas: bark repeats along the trunk; coverage-preserving alpha. */
+const TREE_MAP = /* glsl */ `
+vdDither();
+#ifdef USE_MAP
+{
+  vec2 muv = vMapUv;
+  vec2 gx = dFdx(muv), gy = dFdy(muv);
+  vdBarkF = step(1.0, muv.y);
+  if (vdBarkF > 0.5) { muv.y = ${BV.toFixed(4)} + fract(muv.y) * ${BS.toFixed(4)}; gx.y *= ${BS.toFixed(4)}; gy.y *= ${BS.toFixed(4)}; }
+  vec4 sampledDiffuseColor = textureGrad(map, muv, gx, gy);
+  vec2 ts = vec2(textureSize(map, 0));
+  float mip = max(0.0, 0.5 * log2(max(dot(gx * ts, gx * ts), dot(gy * ts, gy * ts))));
+  sampledDiffuseColor.a *= 1.0 + mip * 0.3;
+  diffuseColor *= sampledDiffuseColor;
+  diffuseColor.rgb *= mix(vdTintV, vec3(1.0), vdBarkF);
+}
+#endif
 `;
 
 const ROCK_FRAG_PARS = /* glsl */ `
 uniform highp sampler2DArray vdAlbedoArr;
 uniform highp sampler2DArray vdLayerNrmArr;
 uniform vec4 vdLook;
-varying vec3 vdWp;
-varying float vdAbove;
 varying vec3 vdWn;
 vec3 vdRockN;
 vec4 vdTri(int layer, vec3 p, vec3 tw, out vec4 nrm) {
@@ -148,39 +233,79 @@ const ROCK_FRAG = /* glsl */ `
 }
 `;
 
+/** One instanced draw: geometry shares the species' attributes plus an 8-float instance stream. */
+interface Draw {
+  mesh: Mesh;
+  buf: Float32Array;
+  ib: InstancedInterleavedBuffer;
+  cap: number;
+}
+
 interface SpeciesRuntime {
   opts: SpeciesOptions;
   built: BuiltSpecies;
-  material: MeshStandardMaterial;
-  depth: MeshDepthMaterial;
-  lod0: InstancedMesh;
-  lod1: InstancedMesh;
-  shadow: InstancedMesh;
-  data: Float32Array;     // 8 floats: x, y, z, rotY, scale, nx, nz, rand
-  imp: Float32Array;      // 8 floats: x, y, z, scale, rotY, layer, tint, 0
+  materials: Material[];
+  /** instance stream source: x, y, z, scale, rotY, nx, nz, layer + rand */
+  inst: Float32Array;
   starts: Uint32Array;
   cells: number;
   count: number;
   layer: number;
   maxScale: number;
   uniforms: Record<string, IUniform>;
-  tints: Color[];
+  fade0: Vector4;
+  fade1: Vector4;
+  lod0: Draw;
+  lod1: Draw;
+  shadow: Draw;
+  tints: [Color, Color];
+  sway: number;
+  translucency: number;
 }
 
-const _m = new Matrix4();
-const _c = new Color();
+const NO_FADE = () => new Vector4(-2, -1, 1e8, 1e9);
+
+function instancedDraw(src: BufferGeometry, cap: number, material: Material, name: string): Draw {
+  const g = new InstancedBufferGeometry();
+  g.index = src.index;
+  for (const k of Object.keys(src.attributes)) g.setAttribute(k, src.attributes[k]);
+  const buf = new Float32Array(cap * 8);
+  const ib = new InstancedInterleavedBuffer(buf, 8);
+  ib.setUsage(DynamicDrawUsage);
+  g.setAttribute('vdT0', new InterleavedBufferAttribute(ib, 4, 0));
+  g.setAttribute('vdT1', new InterleavedBufferAttribute(ib, 4, 4));
+  g.instanceCount = 0;
+  g.boundingSphere = new Sphere(new Vector3(), 1e5);
+  const mesh = new Mesh(g, material);
+  mesh.name = name;
+  mesh.frustumCulled = false;
+  mesh.matrixAutoUpdate = false;
+  mesh.castShadow = false;
+  mesh.receiveShadow = true;
+  mesh.userData.luminaIgnore = true;
+  return { mesh, buf, ib, cap };
+}
+
+function commit(d: Draw, n: number): void {
+  (d.mesh.geometry as InstancedBufferGeometry).instanceCount = n;
+  d.ib.clearUpdateRanges();
+  d.ib.addUpdateRange(0, n * 8);
+  d.ib.needsUpdate = true;
+  d.mesh.visible = n > 0;
+}
 
 export class Forest {
   readonly group = new Group();
   readonly shadowScene = new Scene();
   readonly species: SpeciesRuntime[] = [];
-  atlas: ImpostorAtlas | null = null;
+  readonly atlas = new ImpostorAtlas();
   impostorMesh: Mesh | null = null;
   impostorShadow: Mesh | null = null;
   private impBuf: Float32Array;
   private impShadowBuf: Float32Array;
   private impAttr: InstancedInterleavedBuffer | null = null;
   private impShadowAttr: InstancedInterleavedBuffer | null = null;
+  private readonly impFade = new Vector4(-2, -1, 1e8, 1e9);
   private readonly frustum = new Frustum();
   private readonly pm = new Matrix4();
   private readonly cam = new Vector3();
@@ -196,11 +321,14 @@ export class Forest {
   impostors = true;
   /** distance multiplier driven by the budget controller */
   distanceScale = 1;
+  /** set by Verdant: wind is animating the meshes (motion vectors needed) */
+  swaying = true;
+  private velocityOn = false;
   stats = { lod0: 0, lod1: 0, impostors: 0, triangles: 0, shadowCasters: 0, instances: 0, updateMs: 0 };
 
   constructor(private shared: SharedUniforms, private q: QualitySettings, private terrain: TerrainMesh) {
     this.impBuf = new Float32Array(q.maxInstances * 8);
-    this.impShadowBuf = new Float32Array(Math.min(q.maxInstances, 40000) * 8);
+    this.impShadowBuf = new Float32Array(40000 * 8);
     this.cellsN = Math.ceil(terrain.size / this.cellSize);
     this.cellMin = new Float32Array(this.cellsN * this.cellsN);
     this.cellMax = new Float32Array(this.cellsN * this.cellsN);
@@ -227,114 +355,151 @@ export class Forest {
     const built = this.build(opts, index);
     const isRock = opts.kind === 'rock';
     const tex = built.texture;
-    const uniforms: Record<string, IUniform> = { vdTree: { value: new Vector4(built.height, isRock ? 0 : opts.kind === 'shrub' ? 0.3 : 1, isRock ? 0 : 1, 0) } };
-    const material = new MeshStandardMaterial({
-      color: 0xffffff, roughness: isRock ? 0.85 : 0.8, metalness: 0, map: tex, alphaTest: tex ? 0.5 : 0,
-      side: tex ? DoubleSide : undefined, vertexColors: true,
-    });
-    material.name = `verdant:${opts.name}`;
+    const col = (c: Color | string | undefined, d: Color) => (c instanceof Color ? c : c ? new Color(c) : d);
+    const tints: [Color, Color] = [col(opts.tints?.[0], new Color(0.82, 0.95, 0.8)), col(opts.tints?.[1], new Color(1.12, 1.04, 0.88))];
+    if (isRock) { tints[0] = new Color(1, 1, 1); tints[1] = new Color(1, 1, 1); }
+    const align = opts.align ?? (isRock ? 1 : 0);
+    const sway = isRock ? 0 : opts.kind === 'shrub' ? 0.3 : opts.kind === 'broadleaf' ? 1.3 : 1;
+    const translucency = opts.translucency ?? (opts.kind === 'broadleaf' ? 1 : 0.35);
+    const uniforms: Record<string, IUniform> = {
+      vdTree: { value: new Vector4(built.height, sway, isRock ? 0 : opts.kind === 'broadleaf' ? 1.6 : 1, align) },
+      vdTree2: { value: new Vector4(align > 0 ? 0.18 : 0.05, translucency, 0, 0) },
+      vdTintA: { value: tints[0] },
+      vdTintB: { value: tints[1] },
+    };
+    if (isRock) Object.assign(uniforms, this.terrain.uniforms);
     const defines: Record<string, string | number> = {};
     if (tex) defines.VD_FLUTTER = 1;
-    const vertex: Array<[string, string]> = [['#include <begin_vertex>', TREE_VERT], ['#include <project_vertex>', '#include <project_vertex>\n' + TREE_WP]];
-    const fragment: Array<[string, string]> = [];
-    let shadow = { pos: 'vdWp', normal: 'normalize((vec4(normal, 0.0) * viewMatrix).xyz)', above: 'vdAbove' };
-    if (tex) {
-      // foliage: keep the outward-bent normals on both faces; back-lit translucency
-      fragment.push(['#include <normal_fragment_maps>', 'normal = normalize(vNormal);\n#include <normal_fragment_maps>']);
-      fragment.push(['#include <lights_fragment_end>', `
-  {
-    vec3 Vw = normalize(vdWp - cameraPosition);
-    float back = pow(clamp(dot(Vw, vdSunDir), 0.0, 1.0), 6.0) * 1.3 + 0.05;
-    totalEmissiveRadiance += vdSunColor * vdSunVis * diffuseColor.rgb * back * 0.25 * step(0.0, vdSunDir.y);
-  }
+    const key = 'tree' + (tex ? 'f' : '') + (isRock ? 'r' : '');
+    const mkLit = (fade: Vector4) => {
+      const m = new MeshStandardMaterial({
+        color: 0xffffff, roughness: isRock ? 0.85 : 0.78, metalness: 0, map: tex, alphaTest: tex ? 0.5 : 0,
+        side: tex ? DoubleSide : FrontSide, vertexColors: true,
+      });
+      m.name = `verdant:${opts.name}`;
+      const vertex: Array<[string, string]> = [
+        ['#include <beginnormal_vertex>', 'vdTreeCompute();\nvec3 objectNormal = vdTN;'],
+        ['#include <begin_vertex>', 'vec3 transformed = vdTP;'],
+        ['#include <project_vertex>', '#include <project_vertex>\n' + TREE_WP],
+      ];
+      const fragment: Array<[string, string]> = [['#include <map_fragment>', TREE_MAP]];
+      let shadow = { pos: 'vdWp', normal: 'normalize((vec4(normal, 0.0) * viewMatrix).xyz)', above: 'vdAbove' };
+      if (tex) {
+        // foliage keeps its crown-envelope normal on both faces; thin-leaf transmission
+        fragment.push(['#include <normal_fragment_maps>', 'normal = normalize(vNormal);\n#include <normal_fragment_maps>']);
+        fragment.push(['#include <lights_fragment_end>', `
+  if (vdBarkF < 0.5) totalEmissiveRadiance += vdFoliageTransmission(normalize(vdWp - cameraPosition), normalize((vec4(normal, 0.0) * viewMatrix).xyz), diffuseColor.rgb) * vdTree2.y;
 #include <lights_fragment_end>`]);
-    }
-    if (isRock) {
-      Object.assign(uniforms, this.terrain.uniforms);
-      vertex.push(['#include <worldpos_vertex>', '#include <worldpos_vertex>\nvdWn = normalize(mat3(modelMatrix) * mat3(instanceMatrix) * objectNormal);']);
-      fragment.push(['#include <map_fragment>', '#include <map_fragment>\n' + ROCK_FRAG]);
-      fragment.push(['#include <normal_fragment_maps>', 'normal = normalize((viewMatrix * vec4(vdRockN, 0.0)).xyz);\n#include <normal_fragment_maps>']);
-      shadow = { pos: 'vdWp', normal: 'vdRockN', above: 'vdAbove' };
-    }
-    patchMaterial(material, this.shared, {
-      key: 'tree' + (tex ? 'f' : '') + (isRock ? 'r' : ''),
-      uniforms,
-      defines,
-      vertexPars: TREE_VERT_PARS + (isRock ? 'varying vec3 vdWn;' : ''),
-      fragmentPars: isRock ? ROCK_FRAG_PARS : TREE_FRAG_PARS,
-      vertex,
-      fragment,
-      shadow,
-    });
-    const depth = new MeshDepthMaterial({ map: tex, alphaTest: tex ? 0.5 : 0, side: tex ? DoubleSide : undefined });
-    patchMaterial(depth, this.shared, {
-      key: 'treeDepth' + (tex ? 'f' : ''),
-      uniforms,
-      defines,
-      vertexPars: TREE_VERT_PARS,
-      vertex: [['#include <begin_vertex>', TREE_VERT], ['#include <project_vertex>', '#include <project_vertex>\n' + TREE_WP]],
-      fragmentPars: TREE_FRAG_PARS,
-    });
-    const mk = (g: BufferGeometry, cap: number, mat: MeshStandardMaterial | MeshDepthMaterial, name: string) => {
-      const m = new InstancedMesh(g, mat, cap);
-      m.name = name;
-      m.count = 0;
-      m.frustumCulled = false;
-      m.instanceMatrix.setUsage(DynamicDrawUsage);
-      m.castShadow = false;
-      m.receiveShadow = true;
-      m.userData.luminaIgnore = true;
-      m.customDepthMaterial = depth;
-      m.userData.nextgenDepthMaterial = depth;
-      m.matrixAutoUpdate = false;
+      }
+      if (isRock) {
+        vertex.push(['#include <worldpos_vertex>', '#include <worldpos_vertex>\nvdWn = vdTN;']);
+        fragment.push(['#include <color_fragment>', '#include <color_fragment>\n' + ROCK_FRAG]);
+        fragment.push(['#include <normal_fragment_maps>', 'normal = normalize((viewMatrix * vec4(vdRockN, 0.0)).xyz);\n#include <normal_fragment_maps>']);
+        shadow = { pos: 'vdWp', normal: 'vdRockN', above: 'vdAbove' };
+      }
+      patchMaterial(m, this.shared, {
+        key, uniforms: { ...uniforms, vdFade: { value: fade } }, defines,
+        vertexPars: TREE_VERT_PARS + (isRock ? 'varying vec3 vdWn;' : ''),
+        fragmentPars: TREE_FRAG_PARS + (isRock ? ROCK_FRAG_PARS : ''),
+        vertex, fragment, shadow,
+      });
       return m;
     };
-    const lod0 = mk(built.lod0, 6000, material, `verdant:${opts.name}:lod0`);
-    const lod1 = mk(built.lod1, 24000, material, `verdant:${opts.name}:lod1`);
-    const sh = mk(built.lod1, 20000, depth, `verdant:${opts.name}:shadow`);
-    lod0.setColorAt(0, _c.setRGB(1, 1, 1));
-    lod1.setColorAt(0, _c.setRGB(1, 1, 1));
-    lod0.instanceColor!.setUsage(DynamicDrawUsage);
-    lod1.instanceColor!.setUsage(DynamicDrawUsage);
-    this.group.add(lod0, lod1);
-    this.shadowScene.add(sh);
+    const mkDepth = (fade: Vector4) => {
+      const d = new MeshDepthMaterial({ map: tex, alphaTest: tex ? 0.5 : 0, side: tex ? DoubleSide : FrontSide });
+      patchMaterial(d, this.shared, {
+        key: 'treeDepth' + (tex ? 'f' : ''), uniforms: { ...uniforms, vdFade: { value: fade } }, defines,
+        vertexPars: TREE_VERT_PARS,
+        vertex: [['#include <begin_vertex>', 'vdTreeCompute();\nvec3 transformed = vdTP;'], ['#include <project_vertex>', '#include <project_vertex>\n' + TREE_WP]],
+        fragmentPars: TREE_FRAG_PARS,
+        fragment: [['#include <map_fragment>', TREE_MAP]],
+      });
+      return d;
+    };
+    const fade0 = NO_FADE(), fade1 = NO_FADE();
+    const m0 = mkLit(fade0), m1 = mkLit(fade1), d0 = mkDepth(fade0), d1 = mkDepth(fade1), dS = mkDepth(NO_FADE());
+    const lod0 = instancedDraw(built.lod0, 4000, m0, `verdant:${opts.name}:lod0`);
+    const lod1 = instancedDraw(built.lod1, 16000, m1, `verdant:${opts.name}:lod1`);
+    const shadow = instancedDraw(built.lod1, 20000, dS, `verdant:${opts.name}:shadow`);
+    for (const [d, depth] of [[lod0, d0], [lod1, d1]] as const) {
+      d.mesh.customDepthMaterial = depth;
+      d.mesh.userData.nextgenDepthMaterial = depth;
+      if (!isRock) d.mesh.userData.nextgenVelocity = this.velocityProvider(uniforms, d === lod0 ? fade0 : fade1, defines);
+    }
+    this.group.add(lod0.mesh, lod1.mesh);
+    this.shadowScene.add(shadow.mesh);
     let maxScale = 0;
     const layer = opts.impostor ?? opts.kind !== 'rock' ? this.species.filter((s) => s.layer >= 0).length : -1;
-    const imp = new Float32Array(count * 8);
+    const inst = new Float32Array(count * 8);
     for (let i = 0; i < count; i++) {
       const o = i * 8;
       maxScale = Math.max(maxScale, data[o + 4]);
-      imp[o] = data[o]; imp[o + 1] = data[o + 1]; imp[o + 2] = data[o + 2]; imp[o + 3] = data[o + 4];
-      imp[o + 4] = data[o + 3]; imp[o + 5] = layer; imp[o + 6] = data[o + 7]; imp[o + 7] = 0;
+      inst[o] = data[o]; inst[o + 1] = data[o + 1]; inst[o + 2] = data[o + 2]; inst[o + 3] = data[o + 4];
+      inst[o + 4] = data[o + 3]; inst[o + 5] = data[o + 5]; inst[o + 6] = data[o + 6];
+      inst[o + 7] = Math.max(0, layer) + Math.min(0.999, Math.max(0, data[o + 7])) * 0.98;
     }
-    const tints = [new Color(0.82, 0.95, 0.8), new Color(1.12, 1.04, 0.88)];
-    this.species.push({ opts, built, material, depth, lod0, lod1, shadow: sh, data, imp, starts, cells, count, layer, maxScale, uniforms, tints });
+    this.species.push({
+      opts, built, materials: [m0, m1, d0, d1, dS], inst, starts, cells, count, layer, maxScale, uniforms,
+      fade0, fade1, lod0, lod1, shadow, tints, sway, translucency,
+    });
+  }
+
+  private velocityProvider(uniforms: Record<string, IUniform>, fade: Vector4, defines: Record<string, string | number>): VelocityProvider {
+    return {
+      vertexShader: VD_COMMON + TREE_VERT_PARS + /* glsl */ `
+void main() {
+  mat3 B = vdTreeBasis();
+  vec3 c = vdTreeWorld(position, B);
+  vdTimeShift = -vdTimeDelta;
+  vec3 p = vdTreeWorld(position, B);
+  nextgenVelocity(c, p);
+}`,
+      uniforms: { ...this.shared.u, ...uniforms, vdFade: { value: fade } },
+      defines,
+      side: DoubleSide,
+      isMoving: () => this.velocityOn,
+    };
   }
 
   private build(o: SpeciesOptions, index: number): BuiltSpecies {
     const seed = (o.seed ?? index * 7 + 3) | 0;
     if (o.kind === 'rock') return finish('rock', buildRock(seed, 0), buildRock(seed, 1), null);
     const col = (c: Color | string | undefined, d: Color) => (c instanceof Color ? c : c ? new Color(c) : d);
+    if (o.kind === 'broadleaf') {
+      const sh: BroadleafShape = { ...DEFAULT_BROADLEAF, ...o.broadleaf, seed };
+      sh.leaves = col(o.leaves, sh.leaves);
+      sh.leavesAlt = col(o.leavesAlt, sh.leavesAlt);
+      sh.trunk = col(o.bark, sh.trunk);
+      const tex = broadleafTexture(sh);
+      return finish('broadleaf', buildBroadleaf(sh, 0), buildBroadleaf(sh, 1), tex);
+    }
     const shape: ConiferShape = { ...DEFAULT_SHAPE, ...o.shape, seed };
     shape.needles = col(o.needles, shape.needles);
     shape.tips = col(o.tips, shape.tips);
-    const tex = branchTexture(shape.needles, shape.tips, shape.fullness, seed);
+    shape.trunk = col(o.bark, shape.trunk);
+    const tex = coniferTexture(shape);
     if (o.kind === 'shrub') return finish('shrub', buildShrub(seed, 0), buildShrub(seed, 1), tex);
     return finish('conifer', buildConifer(shape, 0), buildConifer(shape, 1), tex);
   }
 
-  /** Bake impostors for every species that wants them (call once after all species are added). */
+  /**
+   * Bake impostors for every species that wants them (after all species are added). Call again
+   * after a quality change: the atlas is reallocated at the tier's resolution.
+   */
   bakeImpostors(renderer: WebGLRenderer): void {
     const withImp = this.species.filter((s) => s.layer >= 0);
     if (withImp.length === 0) return;
-    const atlas = new ImpostorAtlas(this.q.impostorRes, this.q.impostorFrames, withImp.length, this.q.impostorBlend);
+    const q = this.q;
+    this.atlas.allocate(q.impostorRes, q.impostorFrames, withImp.length, q.impostorBlend);
     for (const s of withImp) {
-      const map = s.material.map as Texture | null;
+      const map = s.built.texture;
       if (map) renderer.initTexture(map);
-      const avg = s.opts.needles instanceof Color ? s.opts.needles : new Color(s.opts.needles ?? DEFAULT_SHAPE.needles);
-      atlas.bake(renderer, s.layer, s.built, map, new Color(1, 1, 1), avg.clone().multiplyScalar(0.8));
+      const avg = s.opts.kind === 'broadleaf'
+        ? new Color(s.opts.leaves ?? DEFAULT_BROADLEAF.leaves)
+        : s.opts.needles instanceof Color ? s.opts.needles : new Color(s.opts.needles ?? DEFAULT_SHAPE.needles);
+      this.atlas.bake(renderer, s.layer, s.built, map, avg.clone().multiplyScalar(0.8), s.sway, s.tints, s.translucency);
     }
-    this.atlas = atlas;
+    if (this.impostorMesh) return;
     const quad = new InstancedBufferGeometry();
     quad.setAttribute('position', new BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
     quad.setIndex([0, 1, 2, 0, 2, 3]);
@@ -352,8 +517,10 @@ export class Forest {
       m.userData.luminaIgnore = true;
       return { m, ib };
     };
-    const depth = atlas.depthMaterial(this.shared);
-    const main = mkImp(this.impBuf, atlas.material(this.shared));
+    const au = { ...this.atlas.uniforms, vdLod: this.terrain.uniforms.vdLod };
+    const live = { ...au, vdFade: { value: this.impFade } };
+    const depth = this.atlas.depthMaterial(this.shared, live, '');
+    const main = mkImp(this.impBuf, this.atlas.material(this.shared, live));
     main.m.name = 'verdant:impostors';
     main.m.customDepthMaterial = depth;
     main.m.userData.nextgenDepthMaterial = depth;
@@ -361,46 +528,24 @@ export class Forest {
     this.impostorMesh = main.m;
     this.impAttr = main.ib;
     this.group.add(main.m);
-    const sh = mkImp(this.impShadowBuf, depth);
+    const sh = mkImp(this.impShadowBuf, this.atlas.depthMaterial(this.shared, { ...au, vdFade: { value: NO_FADE() } }, ''));
     sh.m.name = 'verdant:impostors:shadow';
     this.impostorShadow = sh.m;
     this.impShadowAttr = sh.ib;
     this.shadowScene.add(sh.m);
   }
 
-  private writeInstance(s: SpeciesRuntime, mesh: InstancedMesh, slot: number, i: number, colors: boolean): void {
-    const d = s.data, o = i * 8;
-    const x = d[o], y = d[o + 1], z = d[o + 2], rot = d[o + 3], sc = d[o + 4];
-    const e = mesh.instanceMatrix.array as Float32Array;
-    const k = slot * 16;
-    const align = s.opts.align ?? (s.opts.kind === 'rock' ? 1 : 0);
-    const c = Math.cos(rot), sn = Math.sin(rot);
-    if (align > 0) {
-      let ux = d[o + 5] * align, uz = d[o + 6] * align;
-      let uy = Math.sqrt(Math.max(0, 1 - ux * ux - uz * uz));
-      const ul = Math.hypot(ux, uy, uz); ux /= ul; uy /= ul; uz /= ul;
-      // forward = rotation direction projected onto the plane orthogonal to up
-      let fx = c, fy = 0, fz = -sn;
-      const dp = fx * ux + fy * uy + fz * uz;
-      fx -= ux * dp; fy -= uy * dp; fz -= uz * dp;
-      const fl = Math.hypot(fx, fy, fz) || 1; fx /= fl; fy /= fl; fz /= fl;
-      const zx = fy * uz - fz * uy, zy = fz * ux - fx * uz, zz = fx * uy - fy * ux;
-      e[k] = fx * sc; e[k + 1] = fy * sc; e[k + 2] = fz * sc; e[k + 3] = 0;
-      e[k + 4] = ux * sc; e[k + 5] = uy * sc; e[k + 6] = uz * sc; e[k + 7] = 0;
-      e[k + 8] = zx * sc; e[k + 9] = zy * sc; e[k + 10] = zz * sc; e[k + 11] = 0;
-      e[k + 12] = x; e[k + 13] = y - 0.18 * sc; e[k + 14] = z; e[k + 15] = 1;
-    } else {
-      e[k] = c * sc; e[k + 1] = 0; e[k + 2] = -sn * sc; e[k + 3] = 0;
-      e[k + 4] = 0; e[k + 5] = sc; e[k + 6] = 0; e[k + 7] = 0;
-      e[k + 8] = sn * sc; e[k + 9] = 0; e[k + 10] = c * sc; e[k + 11] = 0;
-      e[k + 12] = x; e[k + 13] = y - 0.05 * sc; e[k + 14] = z; e[k + 15] = 1;
-    }
-    if (colors && mesh.instanceColor) {
-      const t = d[o + 7];
-      const a = s.tints[0], b = s.tints[1];
-      const ca = mesh.instanceColor.array as Float32Array;
-      ca[slot * 3] = a.r + (b.r - a.r) * t; ca[slot * 3 + 1] = a.g + (b.g - a.g) * t; ca[slot * 3 + 2] = a.b + (b.b - a.b) * t;
-    }
+  /** Grow the impostor instance buffer after a tier change. */
+  resize(maxInstances: number): void {
+    if (maxInstances * 8 <= this.impBuf.length || !this.impostorMesh) return;
+    this.impBuf = new Float32Array(maxInstances * 8);
+    const ib = new InstancedInterleavedBuffer(this.impBuf, 8);
+    ib.setUsage(DynamicDrawUsage);
+    const g = this.impostorMesh.geometry as InstancedBufferGeometry;
+    g.setAttribute('vdI0', new InterleavedBufferAttribute(ib, 4, 0));
+    g.setAttribute('vdI1', new InterleavedBufferAttribute(ib, 4, 4));
+    this.impAttr = ib;
+    this.lastCam.set(1e9, 0, 0);
   }
 
   private inFrustum(x: number, y: number, z: number, r: number): boolean {
@@ -420,7 +565,8 @@ export class Forest {
   }
 
   update(camera: Camera, force = false): void {
-    for (const s of this.species) { s.lod0.visible = s.lod1.visible = this.enabled; }
+    this.velocityOn = this.swaying && this.q.motionVectors;
+    for (const s of this.species) { s.lod0.mesh.visible = s.lod1.mesh.visible = this.enabled; }
     if (this.impostorMesh) this.impostorMesh.visible = this.enabled && this.impostors;
     if (!this.enabled) { this.stats.instances = this.stats.triangles = 0; return; }
     camera.updateMatrixWorld();
@@ -434,17 +580,33 @@ export class Forest {
     this.frustum.setFromProjectionMatrix(this.pm);
     const q = this.q, ds = this.distanceScale;
     const meshD = q.meshDistance * ds, lod1D = q.lod1Distance * ds, impD = q.impostorDistance * ds;
+    const band1 = q.fadeBand * ds, band0 = band1 * 0.5;
+    if (band1 > 0) this.impFade.set(meshD - band1, meshD, impD * 0.9, impD);
+    else this.impFade.set(-2, -1, impD * 0.9, impD);
     let impCount = 0;
-    const impCap = this.impBuf.length / 8;
+    const impBuf = this.impBuf, impCap = impBuf.length / 8;
     const half = this.terrain.size / 2, C = this.cellSize, N = this.cellsN;
     const cx = this.cam.x, cy = this.cam.y, cz = this.cam.z;
     let tris = 0, n0 = 0, n1 = 0;
     for (const s of this.species) {
-      const cull = Math.min((s.opts.cullDistance ?? 1e9) * ds, s.layer >= 0 && this.impostors ? impD : meshD);
+      const hasImp = s.layer >= 0 && this.impostors;
+      const cull = Math.min((s.opts.cullDistance ?? 1e9) * ds, hasImp ? impD : meshD);
+      const meshEnd = hasImp ? meshD : cull;
+      // dithered crossfades: LOD0 -> LOD1 at lod1D, LOD1 -> impostor (or nothing) at meshEnd
+      if (band1 > 0) {
+        s.fade0.set(-2, -1, lod1D - band0, lod1D);
+        s.fade1.set(lod1D - band0, lod1D, meshEnd - band1, meshEnd);
+      } else {
+        s.fade0.set(-2, -1, 1e8, 1e9);
+        s.fade1.set(-2, -1, 1e8, 1e9);
+      }
+      const in0 = band1 > 0 ? lod1D - band0 : lod1D;
+      const in2 = band1 > 0 && hasImp ? meshD - band1 : meshD;
       const h = s.built.height * s.maxScale + 2;
       const r = s.built.radius;
       let c0 = 0, c1 = 0;
-      const cap0 = s.lod0.instanceMatrix.count, cap1 = s.lod1.instanceMatrix.count;
+      const b0 = s.lod0.buf, b1 = s.lod1.buf, cap0 = s.lod0.cap, cap1 = s.lod1.cap;
+      const d = s.inst;
       for (let j = 0; j < s.cells; j++) {
         for (let i = 0; i < s.cells; i++) {
           const ci = j * s.cells + i;
@@ -460,31 +622,24 @@ export class Forest {
           if (dist > meshD + 1) {
             // whole cell as impostors: one contiguous copy
             const n = Math.min(b - a, impCap - impCount);
-            if (n > 0 && s.layer >= 0) { this.impBuf.set(s.imp.subarray(a * 8, (a + n) * 8), impCount * 8); impCount += n; }
+            if (n > 0 && hasImp) { impBuf.set(d.subarray(a * 8, (a + n) * 8), impCount * 8); impCount += n; }
             continue;
           }
-          const d = s.data;
           for (let k = a; k < b; k++) {
             const o = k * 8;
-            const px = d[o], py = d[o + 1], pz = d[o + 2], sc = d[o + 4];
-            const ex = px - cx, ey = py + s.built.centerY * sc - cy, ez = pz - cz;
+            const px = d[o], py = d[o + 1], pz = d[o + 2], sc = d[o + 3];
+            const ex = px - cx, ey = py - cy, ez = pz - cz;
             const dd = Math.sqrt(ex * ex + ey * ey + ez * ez);
             if (dd > cull) continue;
             if (!this.inFrustum(px, py + s.built.centerY * sc, pz, r * sc)) continue;
-            if (dd < lod1D && c0 < cap0) this.writeInstance(s, s.lod0, c0++, k, true);
-            else if (dd < meshD && c1 < cap1) this.writeInstance(s, s.lod1, c1++, k, true);
-            else if (s.layer >= 0 && impCount < impCap) { this.impBuf.set(s.imp.subarray(o, o + 8), impCount * 8); impCount++; }
+            if (dd < lod1D && c0 < cap0) { copy8(d, o, b0, c0 * 8); c0++; }
+            if (dd >= in0 && dd < meshEnd && c1 < cap1) { copy8(d, o, b1, c1 * 8); c1++; }
+            if (hasImp && dd >= in2 && impCount < impCap) { copy8(d, o, impBuf, impCount * 8); impCount++; }
           }
         }
       }
-      for (const [m, c] of [[s.lod0, c0], [s.lod1, c1]] as const) {
-        m.count = c;
-        m.instanceMatrix.clearUpdateRanges();
-        m.instanceMatrix.addUpdateRange(0, c * 16);
-        m.instanceMatrix.needsUpdate = true;
-        if (m.instanceColor) { m.instanceColor.clearUpdateRanges(); m.instanceColor.addUpdateRange(0, c * 3); m.instanceColor.needsUpdate = true; }
-        m.visible = c > 0;
-      }
+      commit(s.lod0, c0);
+      commit(s.lod1, c1);
       tris += c0 * triCount(s.built.lod0) + c1 * triCount(s.built.lod1);
       n0 += c0; n1 += c1;
     }
@@ -512,9 +667,10 @@ export class Forest {
     let total = 0;
     for (const s of this.species) {
       let c = 0;
-      const cap = s.shadow.instanceMatrix.count;
+      const cap = s.shadow.cap;
       const hgt = s.built.height * s.maxScale;
-      if (!this.enabled) { s.shadow.count = 0; continue; }
+      if (!this.enabled) { commit(s.shadow, 0); continue; }
+      const d = s.inst;
       for (let j = 0; j < s.cells; j++) {
         for (let i = 0; i < s.cells; i++) {
           const ci = j * s.cells + i;
@@ -527,24 +683,20 @@ export class Forest {
           const ly = e[1] * x + e[5] * y + e[9] * z + e[13];
           const rr = C * 0.75 + (this.cellMax[tc] - this.cellMin[tc]) * 0.5 + hgt;
           if (Math.abs(lx) > half + rr || Math.abs(ly) > half + rr) continue;
-          const d = s.data;
           for (let k = a; k < b; k++) {
             const o = k * 8;
             const px = d[o], py = d[o + 1] + hgt * 0.5, pz = d[o + 2];
             const qx = e[0] * px + e[4] * py + e[8] * pz + e[12];
             const qy = e[1] * px + e[5] * py + e[9] * pz + e[13];
-            const r = s.built.radius * d[o + 4];
+            const r = s.built.radius * d[o + 3];
             if (Math.abs(qx) > half + r || Math.abs(qy) > half + r) continue;
             const dx = px - center.x, dz = pz - center.z;
-            if ((dx * dx + dz * dz < meshRadius * meshRadius || s.layer < 0) && c < cap) this.writeInstance(s, s.shadow, c++, k, false);
-            else if (s.layer >= 0 && impCount < impCap) { this.impShadowBuf.set(s.imp.subarray(o, o + 8), impCount * 8); impCount++; }
+            if ((dx * dx + dz * dz < meshRadius * meshRadius || s.layer < 0) && c < cap) { copy8(d, o, s.shadow.buf, c * 8); c++; }
+            else if (s.layer >= 0 && impCount < impCap) { copy8(d, o, this.impShadowBuf, impCount * 8); impCount++; }
           }
         }
       }
-      s.shadow.count = c;
-      s.shadow.instanceMatrix.clearUpdateRanges();
-      s.shadow.instanceMatrix.addUpdateRange(0, c * 16);
-      s.shadow.instanceMatrix.needsUpdate = true;
+      commit(s.shadow, c);
       total += c;
     }
     if (this.impostorShadow && this.impShadowAttr) {
@@ -556,16 +708,59 @@ export class Forest {
     this.stats.shadowCasters = total + impCount;
   }
 
+  /**
+   * Canopy cover of the scattered trees on a 16 m grid (R8, 0..1 crown area per cell). The terrain
+   * shades it as distant forest beyond the impostor range and in the far ring.
+   */
+  canopyTexture(): DataTexture {
+    const n = 256, cell = this.terrain.size / n, half = this.terrain.size / 2;
+    const acc = new Float32Array(n * n);
+    for (const s of this.species) {
+      if (s.layer < 0) continue;
+      const r = s.built.radiusXZ * 0.8;
+      for (let i = 0; i < s.count; i++) {
+        const o = i * 8;
+        const cx = Math.floor((s.inst[o] + half) / cell), cz = Math.floor((s.inst[o + 2] + half) / cell);
+        if (cx < 0 || cz < 0 || cx >= n || cz >= n) continue;
+        const sc = s.inst[o + 3];
+        acc[cz * n + cx] += Math.PI * r * r * sc * sc;
+      }
+    }
+    const px = new Uint8Array(n * n * 4);
+    for (let i = 0; i < n * n; i++) {
+      const v = Math.min(1, acc[i] / (cell * cell));
+      px[i * 4] = Math.round(Math.sqrt(v) * 255); px[i * 4 + 3] = 255;
+    }
+    const t = new DataTexture(px, n, n, RGBAFormat, UnsignedByteType);
+    t.wrapS = t.wrapT = MirroredRepeatWrapping;
+    t.magFilter = LinearFilter;
+    t.minFilter = LinearMipmapLinearFilter;
+    t.generateMipmaps = true;
+    t.needsUpdate = true;
+    return t;
+  }
+
+  /** Force the next update to rebuild the instance lists. */
+  invalidate(): void { this.lastCam.set(1e9, 0, 0); }
+
   dispose(): void {
     for (const s of this.species) {
       s.built.lod0.dispose(); s.built.lod1.dispose(); s.built.texture?.dispose();
-      s.material.dispose(); s.depth.dispose();
-      s.lod0.dispose(); s.lod1.dispose(); s.shadow.dispose();
+      for (const m of s.materials) m.dispose();
+      for (const d of [s.lod0, s.lod1, s.shadow]) d.mesh.geometry.dispose();
     }
-    this.atlas?.dispose();
+    this.impostorMesh?.geometry.dispose();
+    this.impostorShadow?.geometry.dispose();
+    this.atlas.dispose();
   }
+}
+
+function copy8(src: Float32Array, o: number, dst: Float32Array, p: number): void {
+  dst[p] = src[o]; dst[p + 1] = src[o + 1]; dst[p + 2] = src[o + 2]; dst[p + 3] = src[o + 3];
+  dst[p + 4] = src[o + 4]; dst[p + 5] = src[o + 5]; dst[p + 6] = src[o + 6]; dst[p + 7] = src[o + 7];
 }
 
 function triCount(g: BufferGeometry): number {
   return (g.index ? g.index.count : g.attributes.position.count) / 3;
 }
+

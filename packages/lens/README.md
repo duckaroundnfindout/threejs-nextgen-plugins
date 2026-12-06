@@ -142,9 +142,29 @@ disocclusion test is skipped for the one frame whose previous depth was resized 
 
 `Lens` implements core's `QualityScalable`: `pipeline.autoQuality({ targetFps })` (or
 `pipeline.setQualityTier(tier)`) calls `lens.setQualityTier(tier)` with `LENS_TIERS`: potato
-and low enable `taa.lowQuality` (bilinear history, no locks/anti-flicker) and drop the streak;
-DoF samples 16/28/40/56/72 and motion-blur samples 4/6/8/10/12 from potato to ultra. The
+and low enable `taa.lowQuality` (bilinear history fetch instead of 5-tap Catmull-Rom) and drop the
+streak; DoF samples 16/28/40/56/72 and motion-blur samples 4/6/8/10/12 from potato to ultra. The
 governor drives render scale first, then tiers.
+
+**Potato image quality.** The lens demo has a `mode=ssaa` reference (render scale 2, box
+downsample). The test used camera 0 (power lines and fence), a static view, 1280×720, and six
+frames per mode. Scores are PSNR against SSAA, over all pixels and over edge pixels (the 10 % of
+pixels with the highest gradient). Shimmer is the mean absolute frame-to-frame change on edge
+pixels.
+
+| mode | PSNR all / edges | shimmer (edges) |
+|---|---|---|
+| native, no AA | 26.3 / 16.8 dB | 0 (aliased, crawls when moving) |
+| 50 % bilinear | 23.6 / 14.6 dB | 0 |
+| potato, 50 %, before | 28.3 / 19.1 dB | 6.6 / 255 |
+| **potato, 50 %, now** | 28.2 / 19.1 dB | **5.25 / 255** |
+| high, 90 % | 30.4 / 21.0 dB | 3.5 / 255 |
+
+`lowQuality` used to drop the thin-feature locks and anti-flicker as well. Without them, power
+lines broke into dashes at 50 %. Both are ALU work on samples the shader has already fetched, so
+`lowQuality` now keeps them. On the Radeon 610M iGPU (960×540 → 1080p) this costs +0.43 ms
+(TAA 5.12 → 5.56 ms). Crops: `shots/pq/lens-potato-crops.png` (SSAA, native, bilinear / potato
+before, potato now, high).
 
 ## Sharpness (measured against a 2×2 SSAA reference, showcase hero shot)
 

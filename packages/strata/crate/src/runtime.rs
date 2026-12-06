@@ -233,6 +233,9 @@ pub struct Frame {
     /// <= tau share the main cut; larger values select an independent, coarser cut
     /// (stateless, no hysteresis).
     pub shadow_tau: f32,
+    /// conservative camera-motion slack in world units (asynchronous selection: the cut is
+    /// displayed from a camera up to this far from `cam`): inflates frustum and cone tests
+    pub slack: f32,
 }
 
 pub const SEL_SHADOW: u32 = 1;
@@ -432,9 +435,10 @@ pub fn select(a: &RtAsset, b: &mut RtBatch, f: &Frame, flags: u32) {
                 ];
             }
         }
+        let slack = f.slack.max(0.0);
         let sphere_in = |planes: &[[f32; 4]; 6], c: [f32; 4]| -> bool {
             for p in planes {
-                if p[0] * c[0] + p[1] * c[1] + p[2] * c[2] + p[3] < -c[3] * max_s {
+                if p[0] * c[0] + p[1] * c[1] + p[2] * c[2] + p[3] < -(c[3] * max_s + slack) {
                     return false;
                 }
             }
@@ -471,6 +475,10 @@ pub fn select(a: &RtAsset, b: &mut RtBatch, f: &Frame, flags: u32) {
         let vtau_cull_s = F4::splat(if split { sel.tau_s * 0.99 } else { sel.tau_lo * 0.99 });
         let vaniso = F4::splat(sel.aniso);
         let vrs = F4::splat(max_s);
+        let vslack = F4::splat(slack);
+        // cone test in object units: the camera may be up to slack/min_s away, which moves
+        // dot(v, axis) and cut*|v| by at most that much each
+        let vslack_cone = F4::splat(2.0 * slack / min_s);
         let zero = F4::splat(0.0);
         let one = F4::splat(1.0);
         let vpl: [[F4; 4]; 6] = core::array::from_fn(|i| {
@@ -480,7 +488,7 @@ pub fn select(a: &RtAsset, b: &mut RtBatch, f: &Frame, flags: u32) {
             [F4::splat(pls[i][0]), F4::splat(pls[i][1]), F4::splat(pls[i][2]), F4::splat(pls[i][3])]
         });
         let planes4 = |planes: &[[F4; 4]; 6], x: F4, y: F4, z: F4, r: F4| -> M4 {
-            let nr = zero.sub(r.mul(vrs));
+            let nr = zero.sub(r.mul(vrs).add(vslack));
             let mut m = M4::all();
             for p in planes {
                 let s = p[0].mul(x).add(p[1].mul(y)).add(p[2].mul(z)).add(p[3]);
@@ -570,7 +578,7 @@ pub fn select(a: &RtAsset, b: &mut RtBatch, f: &Frame, flags: u32) {
                             let vz = bz.sub(vcz);
                             let vl = vx.mul(vx).add(vy.mul(vy)).add(vz.mul(vz)).sqrt();
                             let dp = vx.mul(F4::load_slice(&a.ax, c)).add(vy.mul(F4::load_slice(&a.ay, c))).add(vz.mul(F4::load_slice(&a.az, c)));
-                            let back = dp.ge(F4::load_slice(&a.cut, c).mul(vl).add(br));
+                            let back = dp.ge(F4::load_slice(&a.cut, c).mul(vl).add(br).add(vslack_cone));
                             m = m.and(back.not());
                         }
                         vm = m.bits();

@@ -6,12 +6,12 @@
  * and the "Strata off" comparison shows it as the geometry a conventional game would ship.
  */
 import {
-  BufferGeometry, Color, CylinderGeometry, Float32BufferAttribute, Group, IcosahedronGeometry, InstancedMesh, Matrix4, Mesh,
+  BufferGeometry, Color, Float32BufferAttribute, Group, IcosahedronGeometry, InstancedMesh, Matrix4, Mesh,
   MeshStandardMaterial, Quaternion, TorusGeometry, Uint8BufferAttribute, Vector3,
 } from 'three';
-import { Strata, StrataMesh, type StrataAsset } from '@threejs-nextgen/strata';
+import { Strata, StrataMesh, type StrataAsset, type StrataSourceMesh } from '@threejs-nextgen/strata';
 import { Track, SHOULDER } from './track';
-import { rng } from './noise';
+import { rng, Noise } from './noise';
 import { WALL, type RockMesh } from './rockgen';
 
 export interface Circle { x: number; z: number; r: number }
@@ -37,6 +37,77 @@ function toGeometry(m: RockMesh): BufferGeometry {
   return g;
 }
 
+/**
+ * A low-poly Lumina proxy that hugs a Strata asset: an icosphere whose vertices are pushed out to
+ * the asset's surface along their direction (star-shaped fit in the asset's bounding box), then
+ * shrunk a little so the voxel solid stays inside the rock. A loose icosahedron proxy casts
+ * polygonal sun shadows at golden hour that do not match the rock and darkens its top.
+ */
+function fitProxy(asset: StrataAsset, detail = 2, shrink = 0.93): BufferGeometry {
+  const pa = asset.geometry.getAttribute('position');
+  const ico = new IcosahedronGeometry(1, detail);
+  if (!pa || pa.count < 8) return ico;
+  const arr = pa.array as Int16Array, stride = pa.itemSize, n = pa.count, step = Math.max(1, Math.floor(n / 30000));
+  const pts: number[] = [];
+  const v = new Vector3(), lo = new Vector3(1e9, 1e9, 1e9), hi = new Vector3(-1e9, -1e9, -1e9);
+  for (let i = 0; i < n; i += step) {
+    v.set(arr[i * stride] / 32767, arr[i * stride + 1] / 32767, arr[i * stride + 2] / 32767).applyMatrix4(asset.dequant);
+    pts.push(v.x, v.y, v.z); lo.min(v); hi.max(v);
+  }
+  const c = lo.clone().add(hi).multiplyScalar(0.5), h = hi.clone().sub(lo).multiplyScalar(0.5).max(new Vector3(1e-3, 1e-3, 1e-3));
+  const m = pts.length / 3, dirs: Vector3[] = [], rad: number[] = [];
+  for (let k = 0; k < m; k++) {
+    const d = new Vector3((pts[k * 3] - c.x) / h.x, (pts[k * 3 + 1] - c.y) / h.y, (pts[k * 3 + 2] - c.z) / h.z);
+    rad.push(d.length()); dirs.push(d.normalize());
+  }
+  const p = ico.getAttribute('position');
+  for (let i = 0; i < p.count; i++) {
+    v.set(p.getX(i), p.getY(i), p.getZ(i)).normalize();
+    let best = 0;
+    for (let k = 0; k < m; k++) if (dirs[k].dot(v) > 0.96 && rad[k] > best) best = rad[k];
+    if (best === 0) best = 0.6;
+    const r = best * shrink;
+    p.setXYZ(i, c.x + v.x * r * h.x, c.y + v.y * r * h.y, c.z + v.z * r * h.z);
+  }
+  ico.computeVertexNormals();
+  return ico;
+}
+
+/**
+ * A 4 m patch of gravel: ~170 lumpy pebbles (noise-displaced icospheres, varnished tops, pale
+ * undersides, mixed sandstone / basalt / quartz colours), merged into one dense mesh so Strata can
+ * virtualize it as a single asset. A thousand patch instances read as continuous scree and cost a
+ * fraction of nine thousand single-pebble instances.
+ */
+function pebblePatch(seed: number, count = 170, radius = 2.2): StrataSourceMesh {
+  const r = rng(seed), nz = new Noise(seed + 3);
+  const base = new IcosahedronGeometry(1, 2);
+  const bp = base.getAttribute('position'), bi = base.index ? Array.from(base.index.array) : null;
+  const P: number[] = [], C: number[] = [], I: number[] = [];
+  const pal = [[150, 92, 60], [120, 74, 50], [176, 128, 88], [88, 70, 58], [196, 178, 150], [104, 52, 34]];
+  const v = new Vector3();
+  for (let k = 0; k < count; k++) {
+    const a = r() * Math.PI * 2, d = Math.sqrt(r()) * radius;
+    const cx = Math.cos(a) * d, cz = Math.sin(a) * d;
+    const sz = 0.012 + Math.pow(r(), 3) * 0.11, sy = sz * (0.45 + r() * 0.4), sx = sz * (0.8 + r() * 0.5);
+    const yaw = r() * 6.28, cy = Math.cos(yaw), sn = Math.sin(yaw);
+    const col = pal[Math.floor(r() * pal.length)], tone = 0.8 + r() * 0.35;
+    const o = P.length / 3, off = r() * 100;
+    // non-indexed icosphere -> weld by using the base index if present
+    const n = bp.count;
+    for (let i = 0; i < n; i++) {
+      v.set(bp.getX(i), bp.getY(i), bp.getZ(i));
+      const dsp = 1 + 0.22 * nz.n3(v.x * 1.7 + off, v.y * 1.7, v.z * 1.7) + 0.08 * nz.n3(v.x * 4 + off, v.y * 4, v.z * 4);
+      const lx = v.x * sx * dsp, ly = v.y * sy * dsp, lz = v.z * sz * dsp;
+      P.push(cx + lx * cy - lz * sn, Math.max(ly + sy * 0.35, -sy * 0.2), cz + lx * sn + lz * cy);
+      const top = 0.75 + 0.35 * Math.max(0, v.y);
+      C.push(Math.min(255, col[0] * tone * top), Math.min(255, col[1] * tone * top), Math.min(255, col[2] * tone * top), 255);
+    }
+    if (bi) for (const x of bi) I.push(o + x); else for (let i = 0; i < n; i++) I.push(o + i);
+  }
+  return { positions: new Float32Array(P), indices: new Uint32Array(I), colors: new Uint8Array(C) };
+}
+
 let jobId = 0;
 function runWorker(type: 'wall' | 'mesa', seed: number, triangles: number): Promise<{ full: RockMesh; proxy: RockMesh }> {
   return new Promise((resolve, reject) => {
@@ -58,7 +129,7 @@ export async function buildRocks(strata: Strata, track: Track, opts: { detail: n
   const rand = rng(77);
   const L = track.length;
   let done = 0;
-  const tick = (what: string) => opts.onProgress(`Building virtualized rock… ${++done}/7 (${what})`);
+  const tick = (what: string) => opts.onProgress(`Building virtualized rock… ${++done}/8 (${what})`);
 
   // ---------------- assets (all in parallel)
   const wallJob = (seed: number) => runWorker('wall', seed, 900_000 * D).then(async (r) => {
@@ -77,10 +148,11 @@ export async function buildRocks(strata: Strata, track: Track, opts: { detail: n
     tick('mesa');
     return { mesh: meshes[0], proxy: toGeometry(r.proxy) };
   });
-  const [wallA, wallB, boulder, scree, arch, hoodoo, mesa] = await Promise.all([
+  const [wallA, wallB, boulder, scree, arch, hoodoo, mesa, pebble] = await Promise.all([
     wallJob(11), wallJob(23),
     gen('boulder', 3, 600_000, 'boulders'), gen('boulder', 21, 160_000, 'scree'),
     gen('ring', 9, 700_000, 'arch'), gen('spire', 5, 500_000, 'hoodoo'), mesaJob,
+    strata.build(pebblePatch(41), { transfer: true }).then((a) => { tick('gravel'); return a; }),
   ]);
 
   // ---------------- placement
@@ -215,9 +287,51 @@ export async function buildRocks(strata: Strata, track: Track, opts: { detail: n
     scr.push(M(x, track.height(x, z) - 0.1 * sc, z, rand() * 6.28, sc, sc * (0.6 + rand() * 0.5), sc * (0.8 + rand() * 0.4), (rand() - 0.5) * 0.6));
     i++;
   }
-  const boulderProxy = new IcosahedronGeometry(1.1, 1).scale(1, 0.72, 1).translate(0, 0.6, 0);
+  // talus aprons: dense scree fans at every cliff foot, coarser towards the wall
+  for (let i = 0, tries = 0; i < 1400 * D && tries < 30000; tries++) {
+    const s = rand() * L, side = rand() < 0.5 ? -1 : 1, { p, out } = track.frame(s);
+    const foot = track.footDist(p.x + out.x * side * 34, p.z + out.z * side * 34);
+    if (foot > 60) continue;
+    const u = Math.pow(rand(), 0.7); // 0 = out on the fan, 1 = against the wall
+    const d = foot + 3 - (1 - u) * 14 + rand() * 3;
+    const x = p.x + out.x * side * d + (rand() - 0.5) * 6, z = p.z + out.z * side * d + (rand() - 0.5) * 6;
+    if (!free(x, z) || Math.abs(track.dist(x, z)) < SHOULDER + 1.5) continue;
+    const sc = 0.1 + Math.pow(rand(), 2.4) * (0.25 + 0.9 * u);
+    scr.push(M(x, track.height(x, z) - 0.15 * sc, z, rand() * 6.28, sc, sc * (0.5 + rand() * 0.5), sc * (0.8 + rand() * 0.4), (rand() - 0.5) * 0.8));
+    i++;
+  }
+  // slickrock ledges: wide flat slabs half buried in the sand (not voxelised: the coarse proxy
+  // would stand proud of the sand around them and darken it)
+  const slabs: Matrix4[] = [];
+  for (let i = 0, tries = 0; i < 220 * Math.min(1, D + 0.3) && tries < 6000; tries++) {
+    const s = rand() * L, side = rand() < 0.5 ? -1 : 1, { p, out } = track.frame(s);
+    const d = SHOULDER + 4 + Math.pow(rand(), 0.8) * 70;
+    const x = p.x + out.x * side * d, z = p.z + out.z * side * d;
+    if (!free(x, z) || track.height(x, z) > 10) continue;
+    const sc = 1.2 + rand() * 3.5;
+    if (Math.abs(track.dist(x, z)) - sc * 1.3 < SHOULDER + 0.5) continue;
+    slabs.push(M(x, track.height(x, z) - 0.09 * sc, z, rand() * 6.28, sc * 1.4, sc * (0.14 + rand() * 0.12), sc, (rand() - 0.5) * 0.15));
+    i++;
+  }
+  // gravel patches: thousands of pebbles along the verges, the cliff feet and out on the desert
+  // floor, as ~1500 instances of one virtualized gravel-patch asset
+  const peb: Matrix4[] = [];
+  for (let i = 0, tries = 0; i < 1500 * D && tries < 20000; tries++) {
+    const s = rand() * L, side = rand() < 0.5 ? -1 : 1, { p, out } = track.frame(s);
+    const r = rand();
+    const foot = track.footDist(p.x + out.x * side * 34, p.z + out.z * side * 34);
+    const d = r < 0.5 ? SHOULDER + 0.6 + rand() * 6 : r < 0.75 ? foot - 10 + rand() * 12 : SHOULDER + 6 + rand() * 40;
+    const x = p.x + out.x * side * d, z = p.z + out.z * side * d;
+    if (track.riverDist(x, z) < 10 || Math.abs(track.dist(x, z)) < SHOULDER + 0.3) continue;
+    const sc = 0.8 + rand() * 0.5;
+    peb.push(M(x, track.height(x, z) - 0.03, z, rand() * 6.28, sc, sc, sc));
+    i++;
+  }
+  const boulderProxy = fitProxy(boulder);
   add(boulder, boulderProxy, bould, 'boulders');
   add(scree, boulderProxy, scr, 'scree', false);
+  add(boulder, boulderProxy, slabs, 'slabs', false);
+  add(pebble, boulderProxy, peb, 'pebbles', false);
 
   // hoodoos in the open valleys, buttes on the horizon
   const hood: Matrix4[] = [];
@@ -239,7 +353,7 @@ export async function buildRocks(strata: Strata, track: Track, opts: { detail: n
     hood.push(M(x, track.height(x, z) - 4, z, rand() * 6.28, sc * 1.6, sc * (0.9 + rand() * 0.5), sc * 1.6));
     i++;
   }
-  add(hoodoo, new CylinderGeometry(0.25, 0.5, 3.8, 10).translate(0, 1.9, 0), hood, 'hoodoos');
+  add(hoodoo, fitProxy(hoodoo), hood, 'hoodoos');
 
   // mesas: far away, beyond the valleys
   const mesas: Matrix4[] = [];
@@ -253,7 +367,7 @@ export async function buildRocks(strata: Strata, track: Track, opts: { detail: n
   }
   add(mesa.mesh, mesa.proxy, mesas, 'mesas', false);
 
-  const assets = [wallA.asset, wallB.asset, boulder, scree, arch, hoodoo];
+  const assets = [wallA.asset, wallB.asset, boulder, scree, arch, hoodoo, pebble];
   return {
     group, meshes, proxies, material, colliders,
     arch: { s: archS, position: archPos },

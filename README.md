@@ -150,12 +150,13 @@ These are stated in more detail in each package README.
   Verdant's wind), so those can smear.
 - Verdant's terrain is not in Lumina's voxel volume, its trees are card conifers only, and its
   quality tier is fixed at creation.
-- The automatic quality tiers and the potato tier were tuned on one desktop GPU and have not been
-  run on real low-end hardware.
+- The automatic quality tiers were tested on one desktop GPU, one integrated GPU (Radeon 610M)
+  and an emulated slow GPU. Phones have not been tested, and render-scale changes can hitch for a
+  frame or two.
+- Lumina's analytic occluders get expensive when hundreds are in view at once.
 - Patina's glass has no refraction, and its grass and gravel look weak at grazing angles.
 - Atmos has a single cloud layer, and its light shafts are screen-space.
-- Performance figures were taken in headless Chrome on one desktop GPU. Mobile and integrated
-  GPUs have not been tested.
+- Performance figures were taken in headless Chrome on one desktop GPU. Mobile GPUs have not been tested.
 
 ## Building
 

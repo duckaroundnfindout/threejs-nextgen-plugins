@@ -38,6 +38,8 @@ export interface WeatherState {
   cloudThickness: number;
   /** 0 = flat stratus, 1 = towering cumulus. */
   cloudType: number;
+  /** High cirrus layer coverage, 0..1 (thin ice veil + strands above the main clouds). */
+  cirrus: number;
   windSpeed: number;
   windDirection: number;
   // atmosphere
@@ -65,6 +67,7 @@ export const DEFAULT_WEATHER: WeatherState = {
   cloudBase: 1500,
   cloudThickness: 2200,
   cloudType: 0.6,
+  cirrus: 0.3,
   windSpeed: 12,
   windDirection: 40,
   haze: 1,
@@ -84,32 +87,32 @@ export type AtmosPresetName = 'clearNoon' | 'goldenHour' | 'dusk' | 'clearNight'
 
 export const PRESETS: Record<AtmosPresetName, Partial<WeatherState>> = {
   clearNoon: {
-    timeOfDay: 12.5, cloudCoverage: 0.32, cloudDensity: 1, cloudType: 0.7, cloudBase: 1500, cloudThickness: 2200,
+    cirrus: 0.45, timeOfDay: 12.5, cloudCoverage: 0.32, cloudDensity: 1, cloudType: 0.7, cloudBase: 1500, cloudThickness: 2200,
     haze: 1, fogDensity: 0.0005, fogFalloff: 0.05, rain: 0, wetness: 0, lightning: 0, windSpeed: 10,
   },
   goldenHour: {
-    timeOfDay: 18.6, cloudCoverage: 0.42, cloudDensity: 0.9, cloudType: 0.55, cloudBase: 1800, cloudThickness: 2000,
+    cirrus: 0.5, timeOfDay: 18.6, cloudCoverage: 0.42, cloudDensity: 0.9, cloudType: 0.55, cloudBase: 1800, cloudThickness: 2000,
     haze: 1.4, fogDensity: 0.0012, fogFalloff: 0.05, rain: 0, wetness: 0, lightning: 0, windSpeed: 8,
   },
   dusk: {
-    timeOfDay: 19.55, cloudCoverage: 0.38, cloudDensity: 0.8, cloudType: 0.4, cloudBase: 2200, cloudThickness: 1800,
+    cirrus: 0.55, timeOfDay: 19.55, cloudCoverage: 0.38, cloudDensity: 0.8, cloudType: 0.4, cloudBase: 2200, cloudThickness: 1800,
     haze: 1.3, fogDensity: 0.0012, rain: 0, wetness: 0, lightning: 0,
   },
   clearNight: {
-    timeOfDay: 23.0, cloudCoverage: 0.2, cloudDensity: 0.8, cloudType: 0.5, haze: 1, fogDensity: 0.0008,
+    cirrus: 0.25, timeOfDay: 23.0, cloudCoverage: 0.2, cloudDensity: 0.8, cloudType: 0.5, haze: 1, fogDensity: 0.0008,
     rain: 0, wetness: 0, lightning: 0, cityGlow: 0.35, starBrightness: 1,
   },
   overcast: {
-    timeOfDay: 13.0, cloudCoverage: 0.88, cloudDensity: 1.6, cloudType: 0.25, cloudBase: 900, cloudThickness: 2200,
+    cirrus: 0, timeOfDay: 13.0, cloudCoverage: 0.88, cloudDensity: 1.6, cloudType: 0.25, cloudBase: 900, cloudThickness: 2200,
     haze: 2.5, fogDensity: 0.002, fogFalloff: 0.04, rain: 0, wetness: 0.25, lightning: 0, windSpeed: 14,
   },
   rainyNight: {
-    timeOfDay: 22.5, cloudCoverage: 0.85, cloudDensity: 1.5, cloudType: 0.3, cloudBase: 800, cloudThickness: 2500,
+    cirrus: 0, timeOfDay: 22.5, cloudCoverage: 0.85, cloudDensity: 1.5, cloudType: 0.3, cloudBase: 800, cloudThickness: 2500,
     haze: 3, fogDensity: 0.0035, fogFalloff: 0.05, rain: 0.55, wetness: 0.9, puddles: 0.65, ripples: 1,
     cityGlow: 0.45, lightning: 0, windSpeed: 9,
   },
   storm: {
-    timeOfDay: 17.2, cloudCoverage: 0.97, cloudDensity: 2.2, cloudType: 0.85, cloudBase: 700, cloudThickness: 3800,
+    cirrus: 0, timeOfDay: 17.2, cloudCoverage: 0.97, cloudDensity: 2.2, cloudType: 0.85, cloudBase: 700, cloudThickness: 3800,
     haze: 3.5, fogDensity: 0.003, fogFalloff: 0.035, rain: 1, wetness: 1, puddles: 0.85, ripples: 1, lightning: 1,
     windSpeed: 22, cityGlow: 0.7,
   },

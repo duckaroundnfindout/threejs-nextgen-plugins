@@ -42,6 +42,13 @@ export interface SurfaceOptions {
   groundY?: number;
   /** Random offset seed so two materials of the same kind do not line up. */
   offsetSeed?: number;
+  /**
+   * Parallax occlusion strength for kinds that have it (ground kinds: grass, gravel, sand, dirt,
+   * mud, snow, rock). 1 = default depth, 0 = off (switches the shader variant).
+   */
+  parallax?: number;
+  /** Per-surface wetness 0..1 (max with the global `patina.wetness`), e.g. a permanently wet bank. */
+  wet?: number;
 }
 
 const PLACEHOLDER: { a?: DataTexture; b?: DataTexture; c?: DataTexture } = {};
@@ -76,7 +83,7 @@ export class Surface {
   private opts: SurfaceOptions;
   private tiling: Tiling;
   /** shader variant switches */
-  variant = { space: 0, proj: 0, stochastic: true, decals: true };
+  variant = { space: 0, proj: 0, stochastic: true, decals: true, pom: false };
 
   constructor(kind: SurfaceKind, material: MeshStandardMaterial, globals: Uniforms, baked: Promise<BakedMaterial>, opts: SurfaceOptions, flags: { grime: () => boolean }) {
     this.kind = kind;
@@ -102,6 +109,10 @@ export class Surface {
       ptOffset: { value: off },
       ptTint: { value: new Color(1, 1, 1) },
       ptTint2: { value: new Color(1, 1, 1) },
+      ptTintRef: { value: new Color(1, 1, 1) },
+      ptTintRef2: { value: new Color(1, 1, 1) },
+      ptGround: { value: new Vector4(0, def.graze ?? 0, 0, 0) },
+      ptWetP: { value: new Vector4(0, def.porosity ?? 1, def.pooling ?? 1, 0) },
       ptWearP: { value: new Vector4(0.5, 0, def.hideNormal, 1) },
       ptFade0: { value: new Vector4(...def.fade0) },
       ptFade1: { value: new Vector4(...def.fade1) },
@@ -113,6 +124,7 @@ export class Surface {
     this.variant.proj = opts.projection === 'top' ? 1 : 0;
     this.variant.stochastic = opts.stochastic ?? true;
     this.variant.decals = opts.decals ?? true;
+    this.variant.pom = (def.parallax ?? 0) > 0 && (opts.parallax ?? 1) > 0;
     patchSurfaceMaterial(material, this, flags);
     this.ready = baked.then((b) => {
       this.baked = b;
@@ -159,13 +171,19 @@ export class Surface {
     const wp = u.ptWearP.value as Vector4;
     if (op.wear !== undefined) wp.x = op.wear;
     wp.w = op.macro ?? 1;
-    // live colour = ratio to the baked base colour (linear), so `color` sets the actual colour
+    // live colours replace the layer reference colours (see the tint block in glsl.ts). The
+    // reference is the authored bake colour, or the measured layer mean when the recipe has none.
     if (this.baked) {
-      const ca = this.baked.baseColorA, cb = this.baked.baseColorB;
-      const tA = toLinear(op.color, ca), tB = toLinear(op.color2, cb);
-      (u.ptTint.value as Color).setRGB(tA.r / Math.max(ca.r, 1e-3), tA.g / Math.max(ca.g, 1e-3), tA.b / Math.max(ca.b, 1e-3));
-      (u.ptTint2.value as Color).setRGB(tB.r / Math.max(cb.r, 1e-3), tB.g / Math.max(cb.g, 1e-3), tB.b / Math.max(cb.b, 1e-3));
+      const ra = this.baked.refA, rb = this.baked.refB;
+      (u.ptTintRef.value as Color).copy(ra);
+      (u.ptTintRef2.value as Color).copy(rb);
+      (u.ptTint.value as Color).copy(toLinear(op.color, ra));
+      (u.ptTint2.value as Color).copy(toLinear(op.color2, rb));
+      (u.ptMisc.value as Vector4).w = this.baked.intactTint;
+      (u.ptGround.value as Vector4).x = (this.baked.heightRange / this.baked.tile) * (def.parallax ?? 0) * (op.parallax ?? 1);
     }
+    const wet = u.ptWetP.value as Vector4;
+    wet.x = op.wet ?? 0;
     const w = op.weather ?? {};
     (u.ptWeather.value as Vector4).set(w.dirt ?? def.weather[0], w.streaks ?? def.weather[1], w.moss ?? def.weather[2], w.dust ?? def.weather[3]);
     const e = u.ptEdge.value as Vector4;
@@ -176,12 +194,14 @@ export class Surface {
     const proj = op.projection === 'top' ? 1 : 0;
     const stoch = op.stochastic ?? true;
     const decals = op.decals ?? true;
+    const pom = (def.parallax ?? 0) > 0 && (op.parallax ?? 1) > 0;
     const v = this.variant;
-    if (v.space !== space || v.proj !== proj || v.stochastic !== stoch || v.decals !== decals) {
+    if (v.space !== space || v.proj !== proj || v.stochastic !== stoch || v.decals !== decals || v.pom !== pom) {
       v.space = space;
       v.proj = proj;
       v.stochastic = stoch;
       v.decals = decals;
+      v.pom = pom;
       this.material.needsUpdate = true;
     }
     return this;
@@ -190,7 +210,7 @@ export class Surface {
   /** `#define` block for the current variant. */
   defines(grime: boolean, decalsAvailable: boolean): string {
     const v = this.variant;
-    const t = !v.stochastic ? 3 : this.tiling === 'cells' ? 1 : this.tiling === 'hexq' ? 2 : 0;
+    const t = !v.stochastic ? 3 : this.tiling === 'cells' ? 1 : this.tiling === 'hexq' ? 2 : this.tiling === 'hexu' ? 4 : 0;
     const rot = KINDS[this.kind].rotate ? 1 : 0;
     return [
       `#define PT_TILING ${t}`,
@@ -199,6 +219,7 @@ export class Surface {
       `#define PT_PROJ ${v.proj}`,
       `#define PT_GRIME ${grime ? 1 : 0}`,
       `#define PT_DECALS ${v.decals && decalsAvailable ? 1 : 0}`,
+      `#define PT_POM ${v.pom ? 1 : 0}`,
       '#define PT_CURV',
       '',
     ].join('\n');
@@ -206,7 +227,7 @@ export class Surface {
 
   cacheKey(grime: boolean, decalsAvailable: boolean): string {
     const v = this.variant;
-    return `pt:${v.stochastic ? this.tiling : 'plain'}${KINDS[this.kind].rotate ? 'r' : ''}${v.space}${v.proj}${grime ? 'g' : ''}${v.decals && decalsAvailable ? 'd' : ''}`;
+    return `pt:${v.stochastic ? this.tiling : 'plain'}${KINDS[this.kind].rotate ? 'r' : ''}${v.space}${v.proj}${grime ? 'g' : ''}${v.decals && decalsAvailable ? 'd' : ''}${v.pom ? 'p' : ''}`;
   }
 
   dispose(): void {

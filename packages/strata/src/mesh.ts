@@ -19,6 +19,7 @@ import {
 } from 'three';
 import type { StrataAsset } from './asset';
 import type { StrataWasm } from './wasm';
+import type { SelectList, SelectResult } from './select.worker';
 
 export type StrataDebugMode = 'none' | 'clusters' | 'lod' | 'wireframe';
 
@@ -106,8 +107,8 @@ function debugColorTable(asset: StrataAsset, mode: StrataDebugMode): Float32Arra
 }
 
 class List {
-  starts = new Int32Array(0);
-  counts = new Int32Array(0);
+  starts: Int32Array<ArrayBufferLike> = new Int32Array(0);
+  counts: Int32Array<ArrayBufferLike> = new Int32Array(0);
   n = 0;
   tris = 0;
   clusters = 0;
@@ -156,6 +157,26 @@ class List {
       this.indirect.needsUpdate = true;
     }
   }
+  /** Use lists computed by the selection worker (plain arrays, not wasm views). */
+  setArrays(l: SelectList, multi: boolean): void {
+    this.starts = l.starts;
+    this.counts = l.counts;
+    this.n = l.n;
+    this.tris = l.tris;
+    this.clusters = l.clusters;
+    this.buf = null;
+    if (multi && l.inst) {
+      const need = l.n;
+      if (!this.indirect || this.indirect.image.width * this.indirect.image.height < need) {
+        this.indirect?.dispose();
+        this.indirect = makeIndexTexture(Math.max(need * 1.5, 4096));
+      }
+      if (need > 0) {
+        (this.indirect.image.data as Uint32Array).set(l.inst.subarray(0, need));
+        this.indirect.needsUpdate = true;
+      }
+    }
+  }
   invalidate(): void {
     this.buf = null;
   }
@@ -181,6 +202,7 @@ export interface StrataMeshInternals {
   _batch: number;
   _select(flags: number, brute: boolean): void;
   _readLists(debug: StrataDebugMode): void;
+  _applyAsync(r: SelectResult): boolean;
 }
 
 /**
@@ -215,6 +237,14 @@ export class StrataMesh extends Mesh<BufferGeometry, Material> implements Strata
   readonly stats = { triangles: 0, clusters: 0, draws: 0, shadowTriangles: 0, shadowDraws: 0 };
   /** Per-mesh switch; when false the mesh draws full-resolution level 0 (brute force). */
   virtualized = true;
+  /** @internal instance-matrix version (asynchronous selection) */
+  _ver = 0;
+  /** @internal version last sent to the selection worker (-1 = never) */
+  _sentVer = -1;
+  /** @internal the current lists came from the selection worker */
+  _asyncLists = false;
+  /** @internal called once on dispose (Strata frees the worker-side batch) */
+  _onDispose: ((m: StrataMesh) => void) | null = null;
 
   private _count: number;
   private gpuMatrices: DataTexture;
@@ -261,6 +291,8 @@ export class StrataMesh extends Mesh<BufferGeometry, Material> implements Strata
     this.local.set(old.subarray(0, Math.min(old.length, count * 16)));
     for (let i = this._count; i < count; i++) _m.identity().toArray(this.local, i * 16);
     this._count = count;
+    this._ver++;
+    this._asyncLists = false;
     this.asset.wasm.exports.rt_batch_resize(this._batch, count);
     const need = Math.max(4, Math.ceil(Math.sqrt(count * 4) / 4) * 4);
     if (need > this.gpuMatrices.image.width) {
@@ -275,6 +307,7 @@ export class StrataMesh extends Mesh<BufferGeometry, Material> implements Strata
   setMatrixAt(i: number, m: Matrix4): this {
     m.toArray(this.local, i * 16);
     this.matricesDirty = true;
+    this._ver++;
     return this;
   }
 
@@ -294,8 +327,41 @@ export class StrataMesh extends Mesh<BufferGeometry, Material> implements Strata
     this.matricesDirty = false;
   }
 
+  /** @internal */
+  _isDisposed(): boolean {
+    return this.disposed;
+  }
+
+  /** @internal local matrices for the selection worker (synchronises the GPU copy too). */
+  _localMatrices(): Float32Array {
+    if (this.matricesDirty) this.syncLocal();
+    return this.local;
+  }
+
+  /**
+   * @internal adopt lists selected by the worker. Returns false (caller selects synchronously)
+   * when the instance count changed since the request.
+   */
+  _applyAsync(r: SelectResult): boolean {
+    if (r.count !== this._count) return false;
+    if (this.matricesDirty) this.syncLocal();
+    const multi = this._count > 1;
+    this.main.setArrays(r.main, multi);
+    this.shadow.setArrays(r.shadow, multi);
+    const s = this.stats;
+    s.triangles = this.main.tris;
+    s.clusters = this.main.clusters;
+    s.draws = this.main.n;
+    s.shadowTriangles = this.shadow.tris;
+    s.shadowDraws = this.shadow.n;
+    this.applyDebug('none', 0, 0);
+    this._asyncLists = true;
+    return true;
+  }
+
   /** @internal run the wasm selection for this mesh (frame params already written). */
   _select(flags: number, brute: boolean): void {
+    this._asyncLists = false;
     if (this.matricesDirty) this.syncLocal();
     this.asset.wasm.exports.rt_select(this._batch, flags, brute ? 1 : 0);
   }
@@ -423,6 +489,7 @@ export class StrataMesh extends Mesh<BufferGeometry, Material> implements Strata
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this._onDispose?.(this);
     (this.asset as unknown as { meshes: Set<StrataMesh> }).meshes.delete(this);
     this.asset.wasm.exports.rt_batch_free(this._batch);
     this.gpuMatrices.dispose();

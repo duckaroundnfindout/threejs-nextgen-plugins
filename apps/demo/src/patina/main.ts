@@ -1,6 +1,6 @@
 /**
  * Patina demo: a street corner built only from boxes, every surface procedural (no textures, no UVs).
- * URL: ?kind=brick&wear=0.6&decals=0&tiling=0&night=1&cam=near&bench=1
+ * URL: ?kind=brick&color=b02020&wear=0.6&decals=0&tiling=0&night=1&cam=near&bench=1
  */
 import { loadCars } from '../shared/cars';
 import {
@@ -71,7 +71,7 @@ let pickKind = (q.get('kind') as SurfaceKind) ?? 'brick';
 const pick = new Map<SurfaceKind, ReturnType<typeof patina.surface>>();
 const pickMat = (k: SurfaceKind) => {
   let m = pick.get(k);
-  if (!m) { m = patina.surface(k, opts); pick.set(k, m); }
+  if (!m) { m = patina.surface(k, { ...opts, ...(q.has('color') ? { color: '#' + q.get('color') } : {}) }); pick.set(k, m); }
   return m;
 };
 const pedestal = add(new BoxGeometry(2, 2, 2), pickMat(pickKind), -3, 1.15, -6.2);

@@ -51,6 +51,7 @@ export type { AtmosPresetName, AtmosQuality, QualitySettings, WeatherState } fro
 export { moonPhaseForDate } from './astro';
 /** GLSL with `atmosRainExposure(worldPos)` / `atmosOccHeightAt(uv)`; needs uniforms tOcc, uOccRect, uOccTop, uRainSlant (see `atmos.rainOcclusion.uniforms`). */
 export { OCCLUSION_GLSL } from './rain';
+export type { AtmosLocalLight } from './rain';
 
 /**
  * `ctx.shared.get('atmos.rainOcclusion')`: top-down depth map of everything that blocks rain.
@@ -180,6 +181,7 @@ export class Atmos {
   readonly features = {
     sky: true,
     clouds: true,
+    cirrus: true,
     cloudShadows: true,
     aerial: true,
     fog: true,
@@ -273,6 +275,8 @@ export class Atmos {
       uWind: v3(),
       uWindDir: { value: new Vector2(1, 0) },
       uCloudsReady: { value: 0 },
+      uCirrus: { value: 0 },
+      uCirrusAlt: { value: 8.5 },
       uSunCos: { value: Math.cos(this.sunAngularRadius) },
       uSunRadiance: { value: 1 },
       uMoonRadius: { value: this.moonAngularRadius },
@@ -376,6 +380,7 @@ export class Atmos {
   /** Cloud knobs (live views onto `state`). */
   readonly clouds = (() => {
     const s = this.state;
+    const self = this; // this.U is assigned in the constructor, after field initialisers run
     return {
       get coverage() { return s.cloudCoverage; }, set coverage(v: number) { s.cloudCoverage = v; },
       get density() { return s.cloudDensity; }, set density(v: number) { s.cloudDensity = v; },
@@ -384,6 +389,10 @@ export class Atmos {
       get thickness() { return s.cloudThickness; }, set thickness(v: number) { s.cloudThickness = v; },
       /** 0 stratus .. 1 cumulus */
       get type() { return s.cloudType; }, set type(v: number) { s.cloudType = v; },
+      /** high cirrus layer coverage 0..1 (0 = none) */
+      get cirrus() { return s.cirrus; }, set cirrus(v: number) { s.cirrus = v; },
+      /** cirrus altitude (km) */
+      get cirrusAltitude() { return self.U.uCirrusAlt.value as number; }, set cirrusAltitude(v: number) { self.U.uCirrusAlt.value = v; },
       /** m/s */
       get windSpeed() { return s.windSpeed; }, set windSpeed(v: number) { s.windSpeed = v; },
       /** degrees, direction the wind blows towards (0 = +X) */
@@ -572,6 +581,7 @@ export class Atmos {
     U.uCloudBase.value = s.cloudBase / 1000;
     U.uCloudThick.value = s.cloudThickness / 1000;
     U.uCloudType.value = s.cloudType;
+    U.uCirrus.value = this.features.cirrus ? s.cirrus : 0;
     const wa = (s.windDirection * Math.PI) / 180;
     const wx = Math.cos(wa), wz = Math.sin(wa);
     (U.uWindDir.value as Vector2).set(wx, wz);

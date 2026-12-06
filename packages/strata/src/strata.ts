@@ -2,7 +2,9 @@ import {
   BufferAttribute,
   FrontSide,
   Matrix4,
+  Quaternion,
   Vector2,
+  Vector3,
   type BufferGeometry,
   type Camera,
   type InterleavedBufferAttribute,
@@ -17,6 +19,7 @@ import { StrataAsset } from './asset';
 import { StrataMesh, type StrataDebugMode } from './mesh';
 import { loadStrataWasm, SEL_CONE, SEL_FRUSTUM, SEL_MAIN, SEL_MERGE, SEL_SHADOW, WASM_URL, type StrataWasm } from './wasm';
 import type { BuildJobOptions, RawMesh, WorkerRequest, WorkerResponse } from './build.worker';
+import type { SelectItem, SelectRequest, SelectResponse, SelectResult } from './select.worker';
 
 /** Raw indexed triangle mesh accepted by {@link Strata.build}. */
 export interface StrataSourceMesh {
@@ -70,6 +73,25 @@ export interface StrataStats {
   selectionMs: number;
   /** Pixel error threshold actually used last frame (differs from pixelError in budget mode). */
   pixelError: number;
+  /**
+   * Asynchronous selection only: age in ms of the cut drawn this frame (time since its camera
+   * was sent to the worker), the worker's selection time, and the frustum guard band (degrees
+   * per side) / camera-motion slack (world units) the last request used.
+   */
+  asyncAgeMs: number;
+  workerSelectionMs: number;
+  guardDegrees: number;
+  guardSlack: number;
+}
+
+interface SelEntry {
+  mesh: StrataMesh;
+  flags: number;
+  world: Float32Array;
+}
+interface SelRequest {
+  frame: Float32Array;
+  entries: SelEntry[];
 }
 
 interface Job {
@@ -82,7 +104,10 @@ interface Job {
 
 const _vp = new Matrix4();
 const _svp = new Matrix4();
+const _pw = new Matrix4();
 const _size = new Vector2();
+const _q = new Quaternion();
+const _p = new Vector3();
 
 /**
  * Strata runtime + build service. One per renderer is typical.
@@ -127,6 +152,19 @@ export class Strata {
   debug: StrataDebugMode = 'none';
   /** Override the viewport height used for error projection (default: drawing buffer height). */
   viewportHeight = 0;
+  /**
+   * Run cut selection in a dedicated worker instead of on the main thread. `update()` then
+   * applies the newest finished selection (typically from the previous frame's camera) and
+   * sends the current camera; the main thread only copies draw lists. To stay hole-free while
+   * the camera moves, the worker selects with a widened frustum (guard band from the measured
+   * camera angular speed x cut age, at least `asyncGuardDegrees`) and inflates frustum and
+   * backface tests by the predicted camera translation. Supports one camera per frame; debug
+   * views and brute-force meshes are selected synchronously. Meshes without a finished
+   * worker cut yet (new, or instance count changed) are selected synchronously that frame.
+   */
+  asyncSelection = false;
+  /** Minimum frustum guard band, degrees per side, for {@link asyncSelection}. */
+  asyncGuardDegrees = 1;
   readonly stats: StrataStats = {
     sourceTriangles: 0,
     drawnTriangles: 0,
@@ -138,6 +176,10 @@ export class Strata {
     meshes: 0,
     selectionMs: 0,
     pixelError: 1,
+    asyncAgeMs: 0,
+    workerSelectionMs: 0,
+    guardDegrees: 0,
+    guardSlack: 0,
   };
   readonly wasm: StrataWasm;
   cache: boolean;
@@ -152,6 +194,21 @@ export class Strata {
   private nextJob = 1;
   private budgetTau = 1;
   private readonly active: StrataMesh[] = [];
+  /** in-flight / finished builds per source geometry (see build()) */
+  private readonly geomBuilds = new WeakMap<BufferGeometry, Map<string, Promise<StrataAsset>>>();
+  // ---- asynchronous selection state
+  private selWorker: Worker | null = null;
+  private selSeq = 0;
+  private selInFlight: { seq: number; time: number; meshes: Map<number, StrataMesh> } | null = null;
+  private selQueued: SelRequest | null = null;
+  private selResult: { time: number; ms: number; byMesh: Map<StrataMesh, SelectResult> } | null = null;
+  private readonly selAssets = new Set<StrataAsset>();
+  private selAge = 33;
+  private camPrevQ = new Quaternion();
+  private camPrevP = new Vector3();
+  private camPrevT = -1;
+  private camAngSpeed = 0; // rad / ms (decaying max)
+  private camLinSpeed = 0; // world units / ms (decaying max)
 
   private constructor(wasm: StrataWasm, opts: StrataOptions) {
     this.wasm = wasm;
@@ -171,8 +228,46 @@ export class Strata {
   // building / loading
   // ---------------------------------------------------------------------------------------
 
-  /** Build a virtualized asset from a BufferGeometry or raw arrays (in a worker). */
-  async build(source: BufferGeometry | StrataSourceMesh, opts: StrataBuildOptions = {}): Promise<StrataAsset> {
+  /**
+   * Build a virtualized asset from a BufferGeometry or raw arrays (in a worker).
+   *
+   * Builds from a `BufferGeometry` are memoised per geometry (and build options / attribute
+   * versions): building the same geometry again, or concurrently, returns the same asset
+   * (one worker job). The entry is dropped when the asset is disposed or the build fails.
+   * `cache: false` bypasses this memo as well as IndexedDB.
+   */
+  build(source: BufferGeometry | StrataSourceMesh, opts: StrataBuildOptions = {}): Promise<StrataAsset> {
+    const useCache = opts.cache ?? this.cache;
+    if (!('isBufferGeometry' in source) || !useCache) return this.buildUncached(source, opts);
+    const g = source as BufferGeometry;
+    const key = geometryKey(g, opts);
+    let perGeom = this.geomBuilds.get(g);
+    if (!perGeom) this.geomBuilds.set(g, (perGeom = new Map()));
+    const hit = perGeom.get(key);
+    if (hit) {
+      // already built (or in flight): report completion to this caller too
+      if (opts.onProgress) void hit.then(() => opts.onProgress!(1, 'done'), () => {});
+      return hit;
+    }
+    const p = this.buildUncached(g, opts).then(
+      (a) => {
+        const dispose = a.dispose;
+        a.dispose = () => {
+          if (perGeom!.get(key) === p) perGeom!.delete(key);
+          dispose();
+        };
+        return a;
+      },
+      (e) => {
+        perGeom!.delete(key);
+        throw e;
+      },
+    );
+    perGeom.set(key, p);
+    return p;
+  }
+
+  private async buildUncached(source: BufferGeometry | StrataSourceMesh, opts: StrataBuildOptions): Promise<StrataAsset> {
     const mesh = 'isBufferGeometry' in source ? geometryToRaw(source as BufferGeometry) : rawCopy(source as StrataSourceMesh, opts.transfer ?? false);
     const transfer: Transferable[] = [mesh.positions.buffer, mesh.indices.buffer];
     for (const a of [mesh.normals, mesh.uvs, mesh.colors]) if (a) transfer.push(a.buffer);
@@ -233,24 +328,29 @@ export class Strata {
       const tris = (g.index ? g.index.count : g.attributes.position.count) / 3;
       if (tris >= min) targets.push(m);
     });
-    let done = 0;
-    const total = targets.reduce((s, m) => s + triCount(m.geometry), 0) || 1;
-    const progress = new Map<Mesh, number>();
-    const assets = await Promise.all(
-      targets.map((m) =>
-        this.build(m.geometry, {
+    // one build per distinct geometry (meshes sharing a BufferGeometry share the asset)
+    const geoms = [...new Set(targets.map((m) => m.geometry))];
+    const total = geoms.reduce((s, g) => s + triCount(g), 0) || 1;
+    const progress = new Map<BufferGeometry, number>();
+    const built = await Promise.all(
+      geoms.map((g) =>
+        this.build(g, {
           ...opts,
           onProgress: (p, stage) => {
-            progress.set(m, p * triCount(m.geometry));
-            done = [...progress.values()].reduce((a, b) => a + b, 0);
+            progress.set(g, p * triCount(g));
+            let done = 0;
+            for (const v of progress.values()) done += v;
             opts.onProgress?.(done / total, stage);
           },
         }),
       ),
     );
+    const byGeom = new Map(geoms.map((g, i) => [g, built[i]]));
+    // parallel to `meshes` (as before): meshes sharing a geometry share the same asset object
+    const assets = targets.map((m) => byGeom.get(m.geometry)!);
     const meshes: StrataMesh[] = [];
-    targets.forEach((m, i) => {
-      const s = new StrataMesh(assets[i], m.material as Material);
+    targets.forEach((m) => {
+      const s = new StrataMesh(byGeom.get(m.geometry)!, m.material as Material);
       s.name = m.name;
       s.position.copy(m.position);
       s.quaternion.copy(m.quaternion);
@@ -281,6 +381,7 @@ export class Strata {
     a.dispose = () => {
       for (const m of [...(a as unknown as { meshes: Set<StrataMesh> }).meshes]) m.dispose();
       this.assets.delete(a);
+      if (this.selAssets.delete(a)) this.selWorker?.postMessage({ t: 'freeAsset', id: a.runtimeId } satisfies SelectRequest);
       dispose();
     };
     return a;
@@ -321,6 +422,7 @@ export class Strata {
     f[21] = 1 + Math.max(0, this.hysteresis);
     f[22] = ortho ? 1 : 0;
     f[56] = this.shadowErrorScale > 1 ? Math.max(tau, 1e-6) * this.shadowErrorScale : 0;
+    f[57] = 0;
     const sl = this.shadows && this.frustumCulling ? this.shadowLight : null;
     if (sl && sl.castShadow && sl.shadow && sl.shadow.camera) {
       sl.updateMatrixWorld();
@@ -335,6 +437,9 @@ export class Strata {
       f[23] = 0;
     }
 
+    const useAsync = this.asyncSelection && this.enabled && this.debug === 'none';
+    const fresh = useAsync ? this.takeSelResult() : null;
+    const entries: SelEntry[] | null = useAsync ? [] : null;
     const active = this.active;
     active.length = 0;
     let source = 0;
@@ -352,7 +457,14 @@ export class Strata {
         if (this.shadows && m.castShadow) flags |= SEL_SHADOW;
         const debugMat = this.debug !== 'none';
         if (this.backfaceCulling && !mat.wireframe && (debugMat || mat.side === FrontSide)) flags |= SEL_CONE;
-        m._select(flags, !this.enabled || !m.virtualized);
+        if (entries && m.virtualized) {
+          entries.push({ mesh: m, flags, world: new Float32Array(m.matrixWorld.elements) });
+          const r = fresh?.get(m);
+          // newest worker cut, else keep the previous worker cut, else select synchronously now
+          if (!(r && m._applyAsync(r)) && !m._asyncLists) m._select(flags, false);
+        } else {
+          m._select(flags, !this.enabled || !m.virtualized);
+        }
         active.push(m);
         source += a.info.weldedTriangles * m.instanceCount;
         instances += m.instanceCount;
@@ -364,7 +476,7 @@ export class Strata {
     let draws = 0;
     let shadow = 0;
     for (const m of active) {
-      m._readLists(this.debug);
+      if (!m._asyncLists) m._readLists(this.debug);
       tris += m.stats.triangles;
       clusters += m.stats.clusters;
       draws += m.stats.draws;
@@ -389,7 +501,128 @@ export class Strata {
     s.meshes = active.length;
     s.visibleInstances = instances;
     s.pixelError = tau;
+    if (entries) this.requestSelection(camera, this.frameView(fptr), entries); // (memory may have grown)
     s.selectionMs = performance.now() - t0;
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // asynchronous selection (worker)
+  // ---------------------------------------------------------------------------------------
+
+  /** Newest worker result not applied yet (per mesh), and its age bookkeeping. */
+  private takeSelResult(): Map<StrataMesh, SelectResult> | null {
+    const r = this.selResult;
+    if (!r) return null;
+    this.selResult = null;
+    const age = performance.now() - r.time;
+    this.selAge += (age - this.selAge) * 0.2;
+    this.stats.asyncAgeMs = age;
+    this.stats.workerSelectionMs = r.ms;
+    return r.byMesh;
+  }
+
+  private ensureSelWorker(): Worker {
+    if (this.selWorker) return this.selWorker;
+    const wk = new Worker(new URL('./select.worker.ts', import.meta.url), { type: 'module' });
+    wk.onmessage = (ev: MessageEvent<SelectResponse>) => {
+      const msg = ev.data;
+      if (msg.t === 'error') {
+        console.error('strata selection worker:', msg.message);
+        this.selInFlight = null;
+        return;
+      }
+      const inf = this.selInFlight;
+      if (!inf || inf.seq !== msg.seq) return;
+      const byMesh = new Map<StrataMesh, SelectResult>();
+      for (const it of msg.items) {
+        const m = inf.meshes.get(it.batch);
+        if (m && !m._isDisposed()) byMesh.set(m, it);
+      }
+      this.selResult = { time: inf.time, ms: msg.ms, byMesh };
+      this.selInFlight = null;
+      const q = this.selQueued;
+      this.selQueued = null;
+      if (q && this.asyncSelection) this.postSelection(q);
+    };
+    wk.postMessage({ t: 'init', url: this.wasmUrl } satisfies SelectRequest);
+    this.selWorker = wk;
+    return wk;
+  }
+
+  private requestSelection(camera: Camera, f: Float32Array, entries: SelEntry[]): void {
+    this.ensureSelWorker();
+    // camera motion estimate (decaying maxima, so a sudden start is covered quickly and a stop
+    // releases the guard band over ~20 frames)
+    const now = performance.now();
+    camera.getWorldPosition(_p);
+    camera.getWorldQuaternion(_q);
+    if (this.camPrevT >= 0) {
+      const dt = Math.max(now - this.camPrevT, 1);
+      const dq = Math.min(1, Math.abs(_q.dot(this.camPrevQ)));
+      const ang = 2 * Math.acos(dq) / dt;
+      const lin = _p.distanceTo(this.camPrevP) / dt;
+      this.camAngSpeed = Math.max(ang, this.camAngSpeed * 0.9);
+      this.camLinSpeed = Math.max(lin, this.camLinSpeed * 0.9);
+    }
+    this.camPrevQ.copy(_q);
+    this.camPrevP.copy(_p);
+    this.camPrevT = now;
+    // the cut will be displayed ~selAge ms from now (plus up to one frame): 1.5x safety
+    const horizon = (this.selAge + 8) * 1.5;
+    const guard = Math.min((this.asyncGuardDegrees * Math.PI) / 180 + this.camAngSpeed * horizon, 0.6);
+    const slack = this.camLinSpeed * horizon;
+    this.stats.guardDegrees = (guard * 180) / Math.PI;
+    this.stats.guardSlack = slack;
+    const fa = new Float32Array(64);
+    fa.set(f);
+    // widened projection for the frustum planes only (K for the LOD metric stays in fa[19])
+    _pw.copy(camera.projectionMatrix);
+    const e = _pw.elements;
+    if ((camera as Camera & { isOrthographicCamera?: boolean }).isOrthographicCamera) {
+      e[0] /= 1 + guard;
+      e[5] /= 1 + guard;
+    } else {
+      e[0] = 1 / Math.tan(Math.min(Math.atan(1 / e[0]) + guard, 1.55));
+      e[5] = 1 / Math.tan(Math.min(Math.atan(1 / e[5]) + guard, 1.55));
+    }
+    _pw.multiply(camera.matrixWorldInverse);
+    fa.set(_pw.elements, 0);
+    fa[57] = slack;
+    const req: SelRequest = { frame: fa, entries };
+    if (this.selInFlight) this.selQueued = req; // newest camera wins
+    else this.postSelection(req);
+  }
+
+  private postSelection(req: SelRequest): void {
+    const wk = this.selWorker!;
+    const items: SelectItem[] = [];
+    const transfer: Transferable[] = [];
+    const meshes = new Map<number, StrataMesh>();
+    for (const e of req.entries) {
+      const m = e.mesh;
+      if (m._isDisposed()) continue;
+      const a = m.asset;
+      if (!this.selAssets.has(a)) {
+        const sel = a.selectionData();
+        wk.postMessage({ t: 'asset', id: a.runtimeId, sel } satisfies SelectRequest, [sel]);
+        this.selAssets.add(a);
+      }
+      if (!m._onDispose) {
+        m._onDispose = (mm) => this.selWorker?.postMessage({ t: 'freeBatch', batch: mm._batch } satisfies SelectRequest);
+      }
+      const it: SelectItem = { batch: m._batch, asset: a.runtimeId, count: m.instanceCount, flags: e.flags, ver: m._ver, world: e.world };
+      if (m._sentVer !== m._ver) {
+        it.local = m._localMatrices().slice(0, m.instanceCount * 16);
+        transfer.push(it.local.buffer);
+        m._sentVer = m._ver;
+      }
+      transfer.push(e.world.buffer);
+      items.push(it);
+      meshes.set(m._batch, m);
+    }
+    const seq = ++this.selSeq;
+    this.selInFlight = { seq, time: performance.now(), meshes };
+    wk.postMessage({ t: 'frame', seq, frame: req.frame, items } satisfies SelectRequest, [req.frame.buffer, ...transfer]);
   }
 
   private _frame: Float32Array | null = null;
@@ -402,6 +635,8 @@ export class Strata {
   dispose(): void {
     for (const a of [...this.assets]) a.dispose();
     for (const wk of this.workers) wk.terminate();
+    this.selWorker?.terminate();
+    this.selWorker = null;
     this.workers.length = 0;
     this.idle.length = 0;
   }
@@ -472,6 +707,17 @@ function visibleInScene(o: Object3D): boolean {
     p = p.parent;
   }
   return (last as Object3D & { isScene?: boolean }).isScene === true;
+}
+
+/** Memo key of a geometry build: build options + versions of the attributes it reads. */
+function geometryKey(g: BufferGeometry, o: StrataBuildOptions): string {
+  const b = buildOpts(o);
+  let k = `${b.clusterSize}:${b.groupSize}:${g.index ? g.index.version + '/' + g.index.count : '-'}`;
+  for (const n of ['position', 'normal', 'uv', 'color']) {
+    const a = g.getAttribute(n) as (BufferAttribute & { version: number }) | undefined;
+    k += a ? `:${n}${a.version}/${a.count}` : ':';
+  }
+  return k;
 }
 
 function triCount(g: BufferGeometry): number {

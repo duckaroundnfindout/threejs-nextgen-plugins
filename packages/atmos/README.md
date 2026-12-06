@@ -158,13 +158,14 @@ interface AtmosOptions {
 |---|---|
 | `timeOfDay`, `timeSpeed` (h/s), `latitude`, `dayOfYear`, `moonPhase` (0 new … 0.5 full), `northOffset` | time and astronomy |
 | `clouds.{coverage, density, base, thickness, type, windSpeed, windDirection}` | clouds (m, m/s, deg) |
+| `clouds.cirrus` (0..1), `clouds.cirrusAltitude` (km, default 8.5) | high cirrus layer (also `state.cirrus`, set by presets) |
 | `weather.{rain, wetness, puddles, ripples, lightning}` | weather, 0..1 |
 | `fog.{density, height, falloff, haze}` | height fog (1/m) and Mie haze multiplier |
 | `night.{cityGlow, stars}` | night sky |
 | `state` | the raw `WeatherState` (GUI-friendly) |
 | `applyPreset(name, seconds = 0, includeTime = true)` | `clearNoon`, `goldenHour`, `dusk`, `clearNight`, `overcast`, `rainyNight`, `storm` |
 | `quality` / `setQuality(q)` | switch tier at runtime |
-| `features.{sky, clouds, cloudShadows, aerial, fog, shafts, rain, splashes, rainOcclusion, wetness, environment, stars, moon, lightning, nightShift, lensDroplets}` | runtime toggles |
+| `features.{sky, clouds, cirrus, cloudShadows, aerial, fog, shafts, rain, splashes, rainOcclusion, wetness, environment, stars, moon, lightning, nightShift, lensDroplets}` | runtime toggles |
 | `sunLight`, `lightDistance` | the driven `DirectionalLight` |
 | `sunDirection`, `moonDirection`, `keyLightDirection`, `nightFactor` | read-only |
 | `applyWetness(materialOrObject)` | patch explicitly (when auto-patch is off) |
@@ -173,12 +174,34 @@ interface AtmosOptions {
 | `exposureBias` (EV), `maxExposure`, `autoExposure`, `exposure` | exposure |
 | `sunIntensity`, `nightBoost`, `groundAltitude`, `sunAngularRadius`, `moonAngularRadius` | calibration |
 | `composite.shaftStrength`, `bloom.{strength, fogGlow, enabled}` | look |
-| `rainSystem.{dropWidth, streak, frameBlur, opacity, fallSpeed}` | rain look (`streak` = minimum shutter in s; `frameBlur` = fraction of the frame interval a streak also covers, 0 = fixed shutter) |
+| `rainSystem.{shutter, frameBlur, dropWidth, opacity, fallSpeed, defocus, lightScale}` | rain look. `shutter` = exposure time in s (default 1/60; streak length = fall speed × shutter, so ≈ 14 cm); `frameBlur` = fraction of the frame interval a streak also covers (0 = fixed shutter); `defocus` = circle of confusion (px at 1 m) for drops right in front of the lens; `lightScale` = strength of lamp glints. `streak` is a deprecated alias of `shutter`. |
+| `rainSystem.extraLights: AtmosLocalLight[]` | extra (non-three.js) lamps that light rain and splashes; see below |
 | `info`, `gpuTimings` | HUD stats; GPU ms per stage (`EXT_disjoint_timer_query_webgl2`) |
 | `dispose()` | |
 
 Also exported: `AtmosComposite`, `AtmosBloom`, `PRESETS`, `QUALITY`, `DEFAULT_WEATHER`,
-`moonPhaseForDate(date)`, and the `AtmosRainOcclusionInfo`/`AtmosCloudShadowInfo` types.
+`moonPhaseForDate(date)`, and the `AtmosRainOcclusionInfo`/`AtmosCloudShadowInfo`/`AtmosLocalLight`
+types.
+
+**Lights for rain.** Rain and splashes are lit by the 8 lamps nearest the camera, gathered from
+three's `PointLight`/`SpotLight`s, `rainSystem.extraLights`, and an `AtmosLocalLight[]` that any
+plugin may publish as `ctx.shared.set('localLights', list)` (for lights that are not three.js
+lights, e.g. a clustered-lighting plugin):
+
+```ts
+interface AtmosLocalLight {
+  position: Vector3;
+  color: { r: number; g: number; b: number };   // linear
+  intensity: number;                             // candela-like, as three's PointLight
+  range?: number;                                // m, 0 / undefined = inverse square only
+  direction?: Vector3; angle?: number;           // spot: unit direction + cone half-angle (rad)
+}
+```
+
+**Lens droplets.** `features.lensDroplets = true` (off by default) adds procedural water drops on
+the lens while it rains, scaled by the rain amount: two size classes, some sliding down,
+refracting an inverted, defocused view with a darker meniscus. It is part of the bloom pass and
+costs ≈ 0 when off.
 
 ## Quality tiers
 
@@ -282,6 +305,15 @@ Also exported: `AtmosComposite`, `AtmosBloom`, `PRESETS`, `QUALITY`, `DEFAULT_WE
   direction through the base shape every frame, about 0.01 ms. Erosion is approximated by a
   remap, so shadows match the eroded clouds. The material patch multiplies the directional
   light by it, and fog in-scattering uses it at the camera.
+- **Cirrus.** A second, high layer (`clouds.cirrus`, default altitude 8.5 km) is drawn in the sky
+  shader, so it is also in the environment probe and reflections, behind the volumetric layer.
+  It is a thin 2D shell: fibrous strands from the weather noise stretched along the wind and
+  domain-warped, mip-biased so they never alias into contour lines, masked by large patches.
+  Shading is single scattering of sun/moon light (transmittance at the shell altitude) with a
+  forward-peaked ice phase plus sky ambient, optical depth ≈ 0.8 × density / sin(elevation).
+  It dims the sun disc, moon and stars behind it. Cost: four texture taps per sky pixel, nothing
+  when `cirrus` is 0 (overcast/rain presets). Presets: clearNoon 0.45, goldenHour 0.5, dusk 0.55,
+  clearNight 0.25, others 0.
 - **Clear start.** When the noise is ready, the wind phase is set to where the coverage signal
   around the world origin is lowest. Scenes built around (0,0) therefore open in sunshine, and
   clouds drift over afterwards.
@@ -291,11 +323,21 @@ Also exported: `AtmosComposite`, `AtmosBloom`, `PRESETS`, `QUALITY`, `DEFAULT_WE
   - sky-only ambient (upper/lower);
   - plus key-light in-scattering (HG mix) × cloud shadow at the camera;
   - plus city glow and lightning.
-- **Shafts are not additive.** A quarter-resolution radial blur of sky visibility toward the
-  key light (24–48 samples, IGN jitter) gives a screen-space visibility. It **modulates** the
-  fog's key-light in-scattering: occluders carve dark shafts, and nothing is added where the
-  light is unoccluded, so a high sun never veils the image. Shafts are visible in proportion to
-  the fog density, as in reality.
+- **Shafts are not additive.** They **modulate** the fog's key-light in-scattering: occluders
+  carve dark shafts, and nothing is added where the light is unoccluded, so a high sun never
+  veils the image. Shafts are visible in proportion to the fog density, as in reality.
+- **Depth-aware (epipolar) shaft estimate.** A quarter-resolution march toward the key light
+  (24–48 samples, IGN jitter). The sun ray leaving the fog at view depth *s* projects onto the
+  screen line from the pixel (f = 0) to the light (f = 1), at view depth *s/(1−f)*, so an
+  occluder seen at fraction *f* with depth *z* blocks all fog with *s ≤ z(1−f)*. The shadowed part
+  of the pixel's view ray is therefore [0, S*], S* = max z(1−f) over the march, weighted by fog
+  transmittance; clouds on the way dim it by their transmittance. Consequences: far geometry no
+  longer carves dark ghosts into the fog in front of nearer objects; a building in front of the
+  sun shadows the fog before it (and the camera's own fog when the camera is in its shadow); the
+  unreached part of the line (light far away on screen) uses the depth at the light's pixel.
+  The composite upsamples the buffer with a depth-aware 3×3 bilateral filter (the buffer stores
+  the depth it was computed at), which removes the jitter noise and stops the lit fog behind a
+  silhouette from bleeding onto it.
 - A Purkinje (scotopic) shift desaturates and blue-shifts dim pixels at night (`nightShift`).
 
 ### Bloom: `bloom.ts`
@@ -307,25 +349,37 @@ Also exported: `AtmosComposite`, `AtmosBloom`, `PRESETS`, `QUALITY`, `DEFAULT_WE
 
 ### Rain: `rain.ts`
 - **Streaks**: instanced quads in a world-anchored 26×16×26 m box that wraps around the camera.
-  - Each streak is the head-to-tail motion segment over an exposure *time*, at 8.5 m/s plus wind:
-    `max(streak, frameBlur × smoothed frame interval)` (streak = 1/38 s, frameBlur = 1, capped at
-    1/12 s). Above ~38 fps the fixed shutter rules; below, a drop's streak reaches back to where
-    it was last frame, so rain stays continuous lines at 20–30 fps instead of strobing dashes.
+  - Each streak is the head-to-tail motion segment over the shutter *time*, at 8.5 m/s plus wind
+    (drop sizes vary 2×, big drops fall faster): `max(shutter, frameBlur × smoothed frame
+    interval)` (shutter = 1/60 s, frameBlur = 1, capped at 1/12 s). Below the shutter rate a drop's
+    streak reaches back to where it was last frame, so rain stays continuous lines at 20–30 fps
+    instead of strobing dashes.
+  - Motion blur is energy-correct: a drop of diameter *d* px moving *L* px covers each pixel for
+    *d/(L+d)* of the exposure, so long streaks are fainter, as on film. Drops closer than ~1 m get
+    a circle of confusion (`defocus`) and spread the same energy wider: large soft streaks right
+    at the lens, crisp hairlines further out.
     Streak length never depends on a frame count. Under Lens TAA the rain is drawn after the
     scene pass, so Lens' automatic reactive mask (post-effect input minus scene colour) keeps it
     from being averaged away.
   - Width is the physical drop width in pixels, clamped to ≥ 1.2 px; the clamped-away part
     becomes alpha (coverage), so distant rain gets fainter, not fatter.
-  - Shading approximates a drop refracting its surroundings: the blurred scene behind
-    (half-resolution mip), sky ambient, and **per-vertex lighting from the 8 nearest point/spot
-    lights**. Spot cones and a forward-scatter lobe make rain glint under lamps.
-  - Blending is mostly additive (premultiplied with α × 0.5), so drops never read as dark specks.
-  - There is a soft depth test against the scene.
+  - Shading approximates a drop as a ~160° fisheye: mostly sky ambient, plus a dim, desaturated
+    copy of the blurred scene behind it (half-resolution mip), plus **per-vertex lighting from the
+    8 nearest lamps** (three lights, `extraLights`, shared `localLights`). Lamp light is
+    irradiance × phase / 4π with a forward lobe (drops glint when backlit), a weak retro-reflection
+    lobe, spot cones and range windowing, then partly desaturated: a sodium lamp gives warm-tinted
+    rain, never the saturated orange dashes of the old 1/d² × 3 model.
+  - Blending is mostly additive (premultiplied with α × 0.35), so drops never read as dark specks.
+  - Soft depth test against the scene, widening with distance (0.12 m + 3 % of depth).
 - **Occlusion**: an orthographic depth render of the scene from above, using `MeshDepthMaterial`
   as override. It covers 90 m and re-renders when the camera moves more than 15% or every 60
   frames. The lookup is slant-corrected for wind and bilinear-PCF soft.
-- **Splashes**: camera-facing crown sprites spawned on top of whatever the occlusion map says is
-  there (ground, roofs, car bodies), never under cover.
+- **Splashes**: crown sprites spawned on top of whatever the occlusion map says is there (ground,
+  roofs, car bodies), never under cover. The sprite stands upright when seen from the side and
+  leans back towards the camera as the view steepens, so it neither collapses to a sliver from
+  above nor smears flat at grazing angles; far splashes fade sooner at grazing angles (where they
+  would pile up along the horizon), and spawn points on a height step of the occlusion map (kerb
+  and roof edges) are skipped instead of floating. Splashes are lit by the same lamps as the rain.
 
 ### Wet surfaces: `wetness.ts`
 After Lagarde 2013 ("Water drop 2b/3b"). Per pixel, after normal mapping:
@@ -407,6 +461,19 @@ Baseline at 1920×1080, rainy night street, two runs each:
 | Atmos effects off (`off=atmos`) | 3053 / 3065 | 0.29–0.32 |
 | everything on, high | 2152 / 1910 | 0.40–0.42 |
 
+Rain / shaft / cirrus update (Dec 2026), interleaved A/B runs at 1280×720 on the shared GPU,
+minimum of 3–4 runs, `gpu.composite` (which includes the rain draw):
+
+| | before | after |
+|---|---|---|
+| low, rainy night street | 0.080 ms | 0.079 ms |
+| medium, rainy night street | 0.092 ms | 0.091 ms |
+| medium, golden hour looking into the sun (shafts active) | 0.080 ms | 0.085 ms |
+
+The shaft change costs ≈ 5 µs (the bilateral 3×3 upsample) and only where shafts run (not on
+`low`). Cirrus adds four texture taps per sky pixel to the sky pass and nothing when its
+coverage is 0.
+
 So the whole of Atmos costs **≈ 0.15–0.2 ms per frame at 1080p** on this GPU. CPU work per frame
 is ≈ 0.1 ms (astronomy, transmittance at 48 steps, uniform writes). Atmos's per-frame update and
 render paths do not allocate. The env read-back promise (once per probe refresh) and the
@@ -434,12 +501,14 @@ at 1/4 resolution with 32–48 steps.
 - **Aerial perspective** ignores terrain and building shadowing (no volumetric shadowing in the
   AP atlas). Shafts are screen-space only, so they vanish when the light is off screen; by
   design they fade out rather than darkening.
-- **Clouds**: a single layer only (no cirrus layer). The temporal resolve can show slight
+- **Clouds**: one volumetric layer plus a 2D cirrus shell (no cirrus self-shadowing, no shadows
+  cast by cirrus, and cirrus does not move with parallax as the camera climbs). The temporal resolve can show slight
   softness on fast-moving cloud edges at 1/4 resolution. In a test rotating the camera
   2°/frame (≈ 120°/s at 60 fps) no smearing was visible at the high tier.
 - **Rain**: streaks are lit per vertex, so a drop crossing a spot-cone edge is lit uniformly
   along its length. Splashes are sprites, not meshes, and do not appear on surfaces outside the
-  90 m occlusion map. Occlusion ignores objects flagged `atmosNoOcclude` (the sky), points,
+  90 m occlusion map. Lamp lighting uses the 8 lamps nearest the camera, not per drop. Rain
+  density beyond the 26 m drop box comes only from the rain-thickened fog. Occlusion ignores objects flagged `atmosNoOcclude` (the sky), points,
   lines and sprites.
 - **Wetness on vertical surfaces** is only a film; there are no running-water streaks or
   drips.

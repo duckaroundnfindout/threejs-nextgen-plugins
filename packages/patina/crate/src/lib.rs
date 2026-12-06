@@ -15,6 +15,7 @@ mod grime;
 mod img;
 mod mats;
 mod mats2;
+mod mats3;
 mod noise;
 
 use noise::*;
@@ -64,6 +65,11 @@ fn run_recipe(kind: u32, b: img::Band, p: &mats::P, seed: u32) -> img::Mat {
         9 => mats2::tiles(b, p, seed),
         10 => mats2::gravel(b, p, seed),
         11 => mats2::grass(b, p, seed),
+        12 => mats3::sand(b, p, seed),
+        13 => mats3::dirt(b, p, seed),
+        14 => mats3::rock(b, p, seed),
+        15 => mats3::snow(b, p, seed),
+        16 => mats3::mud(b, p, seed),
         _ => img::Mat::new(b, 1.0),
     }
 }

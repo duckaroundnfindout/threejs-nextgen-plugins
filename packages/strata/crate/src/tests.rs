@@ -84,7 +84,7 @@ fn frame(cam: [f32; 3], tau: f32, hyst: f32) -> Frame {
     id[5] = 1.0;
     id[10] = 1.0;
     id[15] = 1.0;
-    Frame { view_proj: id, cam, k: 935.0, tau, hyst, ortho: false, object: id, shadow_vp: None, shadow_tau: 0.0 }
+    Frame { view_proj: id, cam, k: 935.0, tau, hyst, ortho: false, object: id, shadow_vp: None, shadow_tau: 0.0, slack: 0.0 }
 }
 
 fn run_cut(a: &RtAsset, b: &mut RtBatch, f: &Frame) -> Vec<u32> {

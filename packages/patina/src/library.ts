@@ -18,7 +18,7 @@ import { cacheGet, cachePut } from './cache';
 import type { WorkerPool } from './pool';
 
 /** Bump when any recipe changes: invalidates the IndexedDB cache. */
-export const GENERATOR_VERSION = 7;
+export const GENERATOR_VERSION = 8;
 
 export type SurfaceKind =
   | 'asphalt'
@@ -33,9 +33,14 @@ export type SurfaceKind =
   | 'planks'
   | 'tiles'
   | 'gravel'
-  | 'grass';
+  | 'grass'
+  | 'sand'
+  | 'dirt'
+  | 'rock'
+  | 'snow'
+  | 'mud';
 
-export type Tiling = 'hex' | 'cells' | 'hexq';
+export type Tiling = 'hex' | 'cells' | 'hexq' | 'hexu';
 
 export interface KindDef {
   recipe: number;
@@ -57,6 +62,14 @@ export interface KindDef {
   hideNormal: number;
   cellJitter: number;
   hexScale: number;
+  /** parallax occlusion depth multiplier on the baked height range (0 / absent = no parallax) */
+  parallax?: number;
+  /** grazing-angle coverage by the primary tint layer (blades, stones), far-field statistical */
+  graze?: number;
+  /** wet darkening strength (1 = default porous response) */
+  porosity?: number;
+  /** how readily water pools in low spots (1 = default, 0 = drains / never pools) */
+  pooling?: number;
 }
 
 const grey = (k: number, r = 0): [number, number, number, number] => [k, k, k, r];
@@ -191,6 +204,7 @@ export const KINDS: Record<SurfaceKind, KindDef> = {
     },
     fade0: grey(1.0, 0), fade1: grey(0.94, 0.02),
     weather: [0.6, 0.0, 0.8, 0.0], edge: [0.0, 0.0], hideNormal: 0, cellJitter: 0, hexScale: 1.4,
+    parallax: 1, graze: 0.6, pooling: 0.5,
   },
   grass: {
     recipe: 11, tile: 2, tiling: 'hex', rotate: true,
@@ -202,6 +216,70 @@ export const KINDS: Record<SurfaceKind, KindDef> = {
     },
     fade0: [0.95, 1.05, 0.9, 0], fade1: [1.25, 1.05, 0.6, 0.05],
     weather: [0.4, 0.0, 0.3, 0.0], edge: [0.0, 0.0], hideNormal: 0, cellJitter: 0, hexScale: 1.4,
+    parallax: 1, graze: 1, pooling: 0.3, porosity: 0.6,
+  },
+  sand: {
+    recipe: 12, tile: 2, tiling: 'hex', rotate: false,
+    names: { ripples: 11, pebbles: 12, damp: 13 },
+    colorA: '#c4a77d', colorB: '#000000',
+    variants: {
+      beach: { age: 0.3, wear: 0.3, params: { ripples: 0.6, pebbles: 0.12, damp: 0 } },
+      dune: { age: 0.3, wear: 0.2, colorA: '#d0a46a', params: { ripples: 0.95, pebbles: 0, damp: 0 } },
+      wet: { age: 0.3, wear: 0.3, params: { ripples: 0.35, pebbles: 0.2, damp: 0.85 } },
+    },
+    fade0: grey(1.0, 0), fade1: grey(0.95, 0.02),
+    weather: [0.3, 0.0, 0.2, 0.0], edge: [0.0, 0.0], hideNormal: 1, cellJitter: 0, hexScale: 1.3,
+    parallax: 0.6, porosity: 1.1, pooling: 0.35,
+  },
+  dirt: {
+    recipe: 13, tile: 2, tiling: 'hex', rotate: true,
+    names: { clods: 11, stones: 12, cracks: 13, litter: 14 },
+    colorA: '#8b6f55', colorB: '#000000',
+    variants: {
+      path: { age: 0.5, wear: 0.45, params: { clods: 0.5, stones: 0.4, cracks: 0.25, litter: 0.15 } },
+      dry: { age: 0.6, wear: 0.6, colorA: '#a48a6c', params: { clods: 0.3, stones: 0.3, cracks: 0.85, litter: 0.05 } },
+      forest: { age: 0.5, wear: 0.4, colorA: '#5e4a38', params: { clods: 0.6, stones: 0.15, cracks: 0, litter: 0.85 } },
+    },
+    fade0: grey(1.0, 0), fade1: grey(0.94, 0.02),
+    weather: [0.5, 0.0, 0.7, 0.0], edge: [0.0, 0.0], hideNormal: 1, cellJitter: 0, hexScale: 1.4,
+    parallax: 0.9, porosity: 1, pooling: 1,
+  },
+  rock: {
+    recipe: 14, tile: 4, tiling: 'hexu', rotate: false,
+    names: { strata: 11, crossBedding: 12, joints: 13, erosion: 14 },
+    colorA: '#dfc3a4', colorB: '#c3a084',
+    variants: {
+      sandstone: { age: 0.5, wear: 0.5, params: { strata: 0.7, crossBedding: 0.5, joints: 0.5, erosion: 0.4 } },
+      redSandstone: { age: 0.5, wear: 0.5, colorA: '#c08a6a', colorB: '#8e5a44', params: { strata: 0.8, crossBedding: 0.6, joints: 0.5, erosion: 0.5 } },
+      limestone: { age: 0.5, wear: 0.5, colorA: '#c9c5bb', colorB: '#a8a398', params: { strata: 0.5, crossBedding: 0.1, joints: 0.7, erosion: 0.2 } },
+    },
+    fade0: grey(1.03, -0.03), fade1: [0.9, 0.88, 0.86, 0.03],
+    weather: [1.0, 1.2, 0.8, 0.5], edge: [1.0, 0.25], hideNormal: 1, cellJitter: 0, hexScale: 1.2,
+    parallax: 0.5, porosity: 0.8, pooling: 0.5,
+  },
+  snow: {
+    recipe: 15, tile: 3, tiling: 'hex', rotate: false,
+    names: { drift: 11, sparkle: 12, grit: 13, crust: 14 },
+    colorA: '#f4f6f9', colorB: '#000000',
+    variants: {
+      fresh: { age: 0.2, wear: 0.15, params: { drift: 0.5, sparkle: 0.7, grit: 0.1, crust: 0.1 } },
+      packed: { age: 0.7, wear: 0.6, params: { drift: 0.2, sparkle: 0.3, grit: 0.6, crust: 0.6 } },
+    },
+    fade0: grey(1.0, 0), fade1: [0.93, 0.93, 0.92, -0.05],
+    weather: [0.35, 0.0, 0.0, 0.0], edge: [0.0, 0.0], hideNormal: 1, cellJitter: 0, hexScale: 1.2,
+    parallax: 0.6, porosity: 0.35, pooling: 0,
+  },
+  mud: {
+    recipe: 16, tile: 2, tiling: 'hex', rotate: true,
+    names: { prints: 11, water: 12, stones: 13 },
+    colorA: '#5f4e3f', colorB: '#8a7764',
+    variants: {
+      default: { age: 0.5, wear: 0.5, params: { prints: 0.5, water: 0.5, stones: 0.2 } },
+      dry: { age: 0.5, wear: 0.5, params: { prints: 0.35, water: 0.05, stones: 0.3 } },
+    },
+    fade0: grey(1.0, 0), fade1: grey(0.95, 0.02),
+    weather: [0.4, 0.0, 0.3, 0.0], edge: [0.0, 0.0], hideNormal: 1, cellJitter: 0, hexScale: 1.4,
+    parallax: 0.8, porosity: 0.6, pooling: 1.6,
   },
 };
 
@@ -229,6 +307,11 @@ export interface BakedMaterial {
   layout: [number, number, number];
   baseColorA: Color;
   baseColorB: Color;
+  /** linear reference colours of the primary / secondary tint layer (authored, else measured) */
+  refA: Color;
+  refB: Color;
+  /** tint mask of the intact (un-revealed) state */
+  intactTint: number;
   defaultWear: number;
   texA: DataTexture;
   texB: DataTexture;
@@ -339,14 +422,24 @@ function unpack(blob: ArrayBuffer, kind: SurfaceKind, r: ReturnType<typeof resol
   const texB = makeTex(chain(), false);
   const texC = makeTex(chain(), false);
   const v = r.v;
+  const baseA = new Color().setRGB(r.cA[0], r.cA[1], r.cA[2], SRGBColorSpace);
+  const baseB = new Color().setRGB(r.cB[0], r.cB[1], r.cB[2], SRGBColorSpace);
+  // authored colour if the recipe uses one (non-black), else the measured layer mean (linear)
+  const ref = (base: Color, o: number) => {
+    const m = new Color(h[o], h[o + 1], h[o + 2]);
+    return Math.max(base.r, base.g, base.b) > 1e-3 ? base.clone() : m.r + m.g + m.b > 1e-4 ? m : new Color(0.2, 0.2, 0.2);
+  };
   return {
     key: r.key,
     kind,
     def: r.def,
     tile: r.tile,
     layout: r.layout,
-    baseColorA: new Color().setRGB(r.cA[0], r.cA[1], r.cA[2], SRGBColorSpace),
-    baseColorB: new Color().setRGB(r.cB[0], r.cB[1], r.cB[2], SRGBColorSpace),
+    baseColorA: baseA,
+    baseColorB: baseB,
+    refA: ref(baseA, 29),
+    refB: ref(baseB, 32),
+    intactTint: h[28],
     defaultWear: v.wear,
     texA,
     texB,

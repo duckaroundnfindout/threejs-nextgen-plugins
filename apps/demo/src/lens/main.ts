@@ -6,6 +6,7 @@
  *   taa      - native resolution + Lens TAA
  *   bilinear - 50 % per axis, plain bilinear upscale (what core does without Lens)
  *   upscale  - Lens temporal upscale from the quality tier's render scale (default 50 %)
+ *   ssaa     - 2x2 supersampled reference (render scale 2, box downsample): the ground truth
  *
  * URL params (headless captures):
  *   mode=native|taa|bilinear|upscale   split=a,b (e.g. split=native,upscale)   splitx=0..1
@@ -15,12 +16,15 @@
  *   flicker=1.5   dyn=120 (targetFps)   lensdebug=velocity|trust|reactive
  *   full=1 (single pipeline with Lumina + Atmos + Lens: integration test)   preset=<atmos preset>
  *   gpu=frame|passes|both (default both: alternate frames)   ui=0
+ *   quality=auto|potato..ultra|off  fps=60 slowgpu=N qtrace=1   (shared/quality.ts, governs the
+ *             upscale pipeline; default auto unless tier=/dyn=/split= pin the comparison)
  */
 import { Vector3 } from 'three';
 import { NextGenPipeline } from '@threejs-nextgen/core';
-import { GpuTimer, Lens, createLookLut } from '@threejs-nextgen/lens';
+import { GpuTimer, LENS_TIERS, Lens, createLookLut } from '@threejs-nextgen/lens';
 import type { LensQuality, LutLook } from '@threejs-nextgen/lens';
 import { createDemo } from '../shared/demo';
+import { setupQuality } from '../shared/quality';
 import { buildLensWorld } from './scene';
 import { loadCars } from '../shared/cars';
 
@@ -28,13 +32,14 @@ const q = new URLSearchParams(location.search);
 const qb = (k: string, d: boolean) => (q.has(k) ? q.get(k) !== '0' && q.get(k) !== 'false' : d);
 const qn = (k: string, d: number) => (q.has(k) ? Number(q.get(k)) : d);
 
-type Mode = 'native' | 'taa' | 'bilinear' | 'upscale';
-const MODES: Mode[] = ['native', 'taa', 'bilinear', 'upscale'];
+type Mode = 'native' | 'taa' | 'bilinear' | 'upscale' | 'ssaa';
+const MODES: Mode[] = ['native', 'taa', 'bilinear', 'upscale', 'ssaa'];
 const LABEL: Record<Mode, string> = {
   native: 'Native · no AA',
   taa: 'Native · Lens TAA',
   bilinear: '50% · bilinear',
   upscale: 'Lens upscale',
+  ssaa: 'SSAA 2×2 reference',
 };
 
 const full = qb('full', false);
@@ -104,7 +109,7 @@ function createSlot(mode: Mode): Slot {
     lens = Lens.install(pipeline, { quality: mode === 'upscale' ? state.tier : 'native' });
     if (state.dynamic && mode === 'upscale') lens.setTargetFps(state.targetFps);
   } else {
-    pipeline.renderScale = mode === 'bilinear' ? 0.5 : 1;
+    pipeline.renderScale = mode === 'bilinear' ? 0.5 : mode === 'ssaa' ? 2 : 1;
   }
   return { pipeline, lens };
 }
@@ -143,7 +148,7 @@ function slot(mode: Mode): Slot {
     if (lens.enabled !== on) { lens.enabled = on; lens.reset(); }
     const tier: LensQuality = mode === 'upscale' ? state.tier : 'native';
     if (on && lens.quality !== tier) lens.quality = tier;
-    if (!on) fullSlot.pipeline.renderScale = mode === 'bilinear' ? 0.5 : 1;
+    if (!on) fullSlot.pipeline.renderScale = mode === 'bilinear' ? 0.5 : mode === 'ssaa' ? 2 : 1;
     return fullSlot;
   }
   let s = slots.get(mode);
@@ -160,6 +165,21 @@ function applyKnobs(lens: Lens): void {
   Object.assign(lens.grading, knobs.grading);
   Object.assign(lens.film, knobs.film);
   lens.grading.lut = lut;
+}
+
+// quality tiers + governor on the upscale pipeline. The page's knobs are copied into Lens every
+// frame, so the tier-driven ones are synced into the knobs.
+{
+  const governed = fullSlot ?? slot('upscale');
+  setupQuality(demo, governed.pipeline, {
+    default: q.has('tier') || q.has('dyn') || q.has('split') ? 'off' : 'auto',
+    onTier: (t) => {
+      const lt = LENS_TIERS[t];
+      if (!q.has('lowq')) knobs.taa.lowQuality = lt.lowQualityTaa;
+      knobs.dof.samples = lt.dofSamples;
+      knobs.motionBlur.samples = lt.mbSamples;
+    },
+  });
 }
 
 // ------------------------------------------------------------------------------------------
@@ -256,7 +276,7 @@ function renderMode(mode: Mode, timeFrame: boolean): Slot {
 // GUI
 // ------------------------------------------------------------------------------------------
 const fC = gui.addFolder('Compare');
-fC.add(state, 'mode', MODES).name('mode (1-4)').listen();
+fC.add(state, 'mode', MODES).name('mode (1-5)').listen();
 fC.add(state, 'split').name('split view').listen();
 fC.add(state, 'a', MODES).name('left');
 fC.add(state, 'b', MODES).name('right');

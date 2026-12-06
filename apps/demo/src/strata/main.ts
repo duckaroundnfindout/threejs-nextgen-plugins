@@ -6,7 +6,7 @@
  * URL params: strata=0|1  debug=clusters|lod|wireframe  freeze=1  error=<px>  budget=<tris>
  *             instances=<scale>  detail=<scale>  subset=1  cam=near|mid|far|top  shadows=0
  *             prepass=1  hyst=<h>  nocache=1  cull=0  backface=0  shadowcull=0
- *             shadowscale=<x>
+ *             shadowscale=<x>  async=1 (selection in a worker)
  */
 import {
   CameraHelper,
@@ -157,6 +157,9 @@ const strata = await Strata.create({ cache: !flag('nocache', false) });
   const px = new Uint8Array(4);
   const t: number[] = [];
   const sel: number[] = [];
+  // synchronous selection: this loop never yields, so worker results could not arrive
+  const prevAsync = strata.asyncSelection;
+  strata.asyncSelection = false;
   for (let i = 0; i < n; i++) {
     const t0 = performance.now();
     strata.update(camera, renderer);
@@ -165,6 +168,7 @@ const strata = await Strata.create({ cache: !flag('nocache', false) });
     gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); // wait for the GPU
     t.push(performance.now() - t0);
   }
+  strata.asyncSelection = prevAsync;
   const med = (a: number[]) => a.slice().sort((x, y) => x - y)[a.length >> 1];
   return { frameMsMedian: med(t), frameMsMin: Math.min(...t), selectMsMedian: med(sel), drawn: strata.stats.drawnTriangles, shadow: strata.stats.shadowTriangles };
 };
@@ -180,6 +184,7 @@ sun.castShadow = strata.shadows;
 // cull the shadow cut against the sun's shadow camera (LOD still comes from the main camera)
 strata.shadowLight = flag('shadowcull', true) ? sun : null;
 strata.shadowErrorScale = num('shadowscale', 2);
+strata.asyncSelection = flag('async', true); // measured win: ~4 ms of main-thread selection per frame moves to a worker
 
 const detail = num('detail', 1);
 interface Kind {
@@ -265,6 +270,7 @@ const params = {
   shadows: strata.shadows,
   shadowCull: strata.shadowLight !== null,
   shadowScale: strata.shadowErrorScale,
+  async: strata.asyncSelection,
   debug: strata.debug,
   instances: num('instances', 1),
   subset: flag('subset', false),
@@ -348,6 +354,7 @@ fs.add(params, 'shadows').name('shadows').onChange((v: boolean) => {
 });
 fs.add(params, 'shadowCull').name('shadow frustum culling').onChange((v: boolean) => (strata.shadowLight = v ? sun : null));
 fs.add(params, 'shadowScale', 1, 8, 0.25).name('shadow error scale').onChange((v: number) => (strata.shadowErrorScale = v));
+fs.add(params, 'async').name('selection in worker').onChange((v: boolean) => (strata.asyncSelection = v));
 const fv = gui.addFolder('View');
 fv.add(params, 'debug', ['none', 'clusters', 'lod', 'wireframe']).name('debug view').onChange((v: StrataDebugMode) => (strata.debug = v));
 fv.add(params, 'instances', 0, 2, 0.05).name('instance scale').onChange(applyInstances);
@@ -410,8 +417,11 @@ async function virtualizeGlb(data: ArrayBuffer, name: string): Promise<void> {
     minTriangles: 2000,
     onProgress: (p, stage) => setProgress(name, p, stage),
   });
-  const tris = va.reduce((a, x) => a + x.info.weldedTriangles, 0);
-  setProgress(name, 1, `${vm.length} meshes · ${fmt(tris)} tris virtualized`);
+  // meshes sharing a geometry share one asset (one build)
+  const unique = [...new Set(va)];
+  const tris = unique.reduce((a, x) => a + x.info.weldedTriangles, 0);
+  setProgress(name, 1, `${vm.length} meshes · ${unique.length} builds · ${fmt(tris)} tris virtualized`);
+  (window as unknown as { __virtualized: object }).__virtualized = { meshes: vm.length, builds: unique.length };
 }
 
 // ?glbtest=1: export a dense procedural knot to .glb in memory and run it through the same
@@ -421,8 +431,16 @@ if (flag('glbtest', false)) {
   const { TorusKnotGeometry } = await import('three');
   const knot = new Mesh(new TorusKnotGeometry(1, 0.32, 1200, 160), new MeshStandardMaterial({ color: 0x8a9bb0, roughness: 0.35, metalness: 0.6 }));
   knot.name = 'knot';
-  const glb = (await new GLTFExporter().parseAsync(knot, { binary: true })) as ArrayBuffer;
-  await virtualizeGlb(glb, 'knot.glb (384k tris)');
+  // a second node instancing the same glTF mesh: GLTFLoader gives both one BufferGeometry, so
+  // virtualize() must build it once
+  const knot2 = new Mesh(knot.geometry, knot.material);
+  knot2.name = 'knot2';
+  knot2.position.set(3.2, 0, 0);
+  knot2.scale.setScalar(0.6);
+  const pair = new Group();
+  pair.add(knot, knot2);
+  const glb = (await new GLTFExporter().parseAsync(pair, { binary: true })) as ArrayBuffer;
+  await virtualizeGlb(glb, 'knot.glb (2 nodes, 1 mesh, 384k tris)');
 }
 
 // ------------------------------------------------------------------------------------------
@@ -442,9 +460,112 @@ if (flag('freeze', false)) {
   );
 }
 
+// Scripted motion test (scripts/shot.mjs --eval): orbit the camera `deg` degrees per frame for
+// `frames` frames (`ms` between frames, so worker results can arrive), with the given selection
+// mode. Returns main-thread timings and compares the last frame against a synchronous selection
+// for the same camera (holes from a lagging async cut would show up as large pixel differences).
+let testing = false;
+(window as unknown as { __strataMotionTest: (o: object) => Promise<object> }).__strataMotionTest = async (o: { frames?: number; deg?: number; ms?: number; async?: boolean; guard?: number; show?: boolean }) => {
+  const frames = o.frames ?? 90;
+  const deg = o.deg ?? 1.5;
+  const ms = o.ms ?? 16;
+  testing = true;
+  const gl = renderer.getContext();
+  const W = gl.drawingBufferWidth;
+  const H = gl.drawingBufferHeight;
+  const read = () => {
+    const px = new Uint8Array(W * H * 4);
+    gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    return px;
+  };
+  const prevAsync = strata.asyncSelection;
+  strata.asyncSelection = o.async ?? false;
+  const prevGuard = strata.asyncGuardDegrees;
+  if (o.guard !== undefined) strata.asyncGuardDegrees = o.guard;
+  const tgt = controls.target.clone();
+  const off = camera.position.clone().sub(tgt);
+  const upd: number[] = [];
+  const cpu: number[] = [];
+  const tris: number[] = [];
+  const ages: number[] = [];
+  let a: Uint8Array | null = null;
+  for (let i = 0; i < frames; i++) {
+    off.applyAxisAngle(new Vector3(0, 1, 0), (deg * Math.PI) / 180);
+    camera.position.copy(tgt).add(off);
+    camera.lookAt(tgt);
+    camera.updateMatrixWorld();
+    sun.target.position.set(tgt.x, 0, tgt.z);
+    sun.position.copy(sun.target.position).addScaledVector(sunDir, 300);
+    const t0 = performance.now();
+    strata.update(camera, renderer);
+    const t1 = performance.now();
+    pipeline.render(scene, camera);
+    cpu.push(performance.now() - t0);
+    upd.push(t1 - t0);
+    tris.push(strata.stats.drawnTriangles);
+    ages.push(strata.stats.asyncAgeMs);
+    if (i === frames - 1) a = read();
+    else await new Promise((r) => setTimeout(r, ms));
+  }
+  // reference: synchronous selection for exactly the same camera
+  strata.asyncSelection = false;
+  strata.update(camera, renderer);
+  pipeline.render(scene, camera);
+  const b = read();
+  let big = 0;
+  let sum = 0;
+  for (let i = 0; i < W * H; i++) {
+    const d = Math.abs(a![i * 4] - b[i * 4]) + Math.abs(a![i * 4 + 1] - b[i * 4 + 1]) + Math.abs(a![i * 4 + 2] - b[i * 4 + 2]);
+    sum += d;
+    if (d > 96) big++;
+  }
+  if (o.show) {
+    // overlay: the tested frame, with pixels that differ from the synchronous reference in magenta
+    const c = document.createElement('canvas');
+    c.width = W;
+    c.height = H;
+    c.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;z-index:50;pointer-events:none';
+    const g = c.getContext('2d')!;
+    const img = g.createImageData(W, H);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = ((H - 1 - y) * W + x) * 4;
+        const o4 = (y * W + x) * 4;
+        const d = Math.abs(a![i] - b[i]) + Math.abs(a![i + 1] - b[i + 1]) + Math.abs(a![i + 2] - b[i + 2]);
+        const hot = d > 96;
+        img.data[o4] = hot ? 255 : a![i] * 0.5;
+        img.data[o4 + 1] = hot ? 0 : a![i + 1] * 0.5;
+        img.data[o4 + 2] = hot ? 255 : a![i + 2] * 0.5;
+        img.data[o4 + 3] = 255;
+      }
+    }
+    g.putImageData(img, 0, 0);
+    document.body.appendChild(c);
+  }
+  strata.asyncSelection = prevAsync;
+  strata.asyncGuardDegrees = prevGuard;
+  controls.target.copy(tgt);
+  controls.update();
+  testing = false;
+  const med = (x: number[]) => x.slice(10).sort((p, q) => p - q)[(x.length - 10) >> 1];
+  return {
+    mode: o.async ? 'async' : 'sync',
+    updateMsMedian: med(upd),
+    cpuMsMedian: med(cpu),
+    drawnMedian: med(tris),
+    ageMsMedian: med(ages),
+    guardDeg: strata.stats.guardDegrees,
+    workerMs: strata.stats.workerSelectionMs,
+    pixelsOver96: big,
+    pixelFracOver96: big / (W * H),
+    meanAbsDiff: sum / (W * H * 3),
+  };
+};
+
 let fpsAcc = 0;
 let fpsFrames = 0;
 demo.start((dt) => {
+  if (testing) return;
   // keep the sun's shadow frustum centred on what we look at
   const tgt = controls.target;
   sun.target.position.set(tgt.x, 0, tgt.z);
@@ -463,6 +584,11 @@ demo.start((dt) => {
     demo.stat('shadow tris', fmt(s.shadowTriangles));
     demo.stat('instances', s.instances);
     demo.stat('select ms', Number(s.selectionMs.toFixed(2)));
+    if (strata.asyncSelection) {
+      demo.stat('worker ms', Number(s.workerSelectionMs.toFixed(2)));
+      demo.stat('cut age ms', Number(s.asyncAgeMs.toFixed(1)));
+      demo.stat('guard °', Number(s.guardDegrees.toFixed(2)));
+    }
     demo.stat('τ px', Number(s.pixelError.toFixed(2)));
     demo.stat('build', anyCached && totalBuildMs < 1 ? 'cached' : `${(wallMs / 1000).toFixed(1)} s wall`);
     demo.stat('mode', strata.enabled ? (strata.freeze ? 'frozen' : 'strata') : 'brute force');

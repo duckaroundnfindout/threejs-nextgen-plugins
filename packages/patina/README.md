@@ -42,11 +42,14 @@ await patina.bakeWeathering(staticRoot, { voxel: 0.15 });
   Each frame it reads `rain` and `wetness` from `ctx.shared`. The values used are `max(shared, patina.rain / patina.wetness)`.
 - **`patina.surface(kind, opts)`**: returns a new `MeshStandardMaterial & { patina: Surface }`.
 - **`patina.apply(material, kind, opts)`**: patches an existing standard or physical material in place and returns the `Surface`.
-- **Kinds**: `asphalt concrete kerb pavers brick plaster paintedMetal corrugated rust planks tiles gravel grass`.
+- **Kinds**: `asphalt concrete kerb pavers brick plaster paintedMetal corrugated rust planks tiles gravel grass sand dirt rock snow mud`.
+  - Outdoor kinds: `sand` (wind ripples, mineral specks, pebbles; variants `beach dune wet`), `dirt` (clods, stones, drying cracks, leaf litter; `path dry forest`), `rock` (bedded sandstone/limestone with joints and honeycomb pits, `hexu` tiling keeps beds continuous; `sandstone redSandstone limestone`), `snow` (drifts, sparkle facets, icy crust, grit revealed by wear; `fresh packed`), `mud` (prints, standing water in lows, drier crust on highs; `default dry`).
+  - Live tints: `color` replaces the reference colour of the primary tint layer, `color2` the secondary one. The reference is the authored bake colour, or the measured layer mean when the recipe has none (gravel, grass, rust). Mixed texels blend colours rather than ratios, so chip edges and mips no longer turn pink. Layers: gravel = stones / soil, grass = vegetation / soil, mud = wet mud / crust, rock = rock / iron-rich beds.
 - **`SurfaceOptions`**:
   - Appearance: `color`, `color2`, `wear` (0..1), `scale`, `rotation`, `macro`, `normalStrength`, `roughness`.
   - Mapping: `space: 'world' | 'object'`, `projection: 'triplanar' | 'top'`, `stochastic` (non-tiling on/off), `decals`, `offsetSeed`.
   - Weathering: `weather: { dirt, streaks, moss, dust }`, `edgeWear`, `groundY`.
+  - Ground: `parallax` (parallax occlusion strength for ground kinds, 0 = off), `wet` (per-surface wetness; each kind has its own porosity and pooling, e.g. mud pools readily, sand drains, snow never pools).
   - Baking: `bake: { variant, seed, age, colorA, colorB, ...params }`.
 - **`surface.set(opts)`**: live update. It only uploads uniforms, except for `space`, `projection`, `stochastic` and `decals`, which switch the shader variant.
   `surface.wear = x` and `patina.setWear(x)` set wear on one surface or on all of them.
@@ -186,11 +189,11 @@ WASM binary: about 260 KiB.
 
 ## Known limitations and artifacts
 
-- No parallax occlusion mapping.
+- Parallax occlusion mapping only on up-facing surfaces (Y projection) of ground kinds. It fades out below about 1 px of parallax, so it only costs near the camera. There is no self-shadowing and no silhouette displacement.
 - The Lumina distance field is not used: weathering uses its own coarse voxel volume (≥ 0.15 m), so thin features under about 2 voxels get blurred dirt.
 - Far from the origin (> ~10 km), fp32 world-space mapping loses precision. Use `space: 'object'` or re-centre the scene.
 - Triplanar projection shows soft blend seams on 45° faces. Hex tiling slightly lowers contrast where 3 taps blend (variance-preserving blending limits this).
-- `grass` and `gravel` read poorly at grazing angles: they have no geometry or parallax.
+- `grass` and `gravel` now use parallax near the camera and statistical top-layer coverage at grazing distance. Blades are still flat: there is no sideways blade geometry.
 - Glass uses alpha blending with a Fresnel term; there is no transmission or refraction.
 - Car paint flakes are procedural 3D cells. At a distance they fade into a roughness increase rather than sparkling.
 - Per-vertex curvature (`bakeCurvature`) only works on smooth, indexed meshes.

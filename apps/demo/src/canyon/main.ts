@@ -12,9 +12,9 @@
  *      time=<hours>  preset=goldenHour|clearNoon|dusk|clearNight|storm  car=<name>  paint=<0..9>
  *      strata=0 lumina=0 atmos=0 patina=0 lens=0  view=gi|ao|reflections|lod|clusters  touch=1  mute=1
  */
-import { Color, Vector3, type Mesh, type Material, type MeshStandardMaterial } from 'three';
+import { Box3, Color, Vector3, type Mesh, type Material, type MeshStandardMaterial } from 'three';
 import { NextGenPipeline } from '@threejs-nextgen/core';
-import { Lumina } from '@threejs-nextgen/lumina';
+import { Lumina, type OccluderHandle } from '@threejs-nextgen/lumina';
 import { Atmos, type AtmosPresetName } from '@threejs-nextgen/atmos';
 import { Lens, createLookLut } from '@threejs-nextgen/lens';
 import { Patina } from '@threejs-nextgen/patina';
@@ -87,15 +87,21 @@ const presetName = (q.get('preset') as AtmosPresetName) ?? 'goldenHour';
 const atmos = await Atmos.create(pipeline, scene, { quality: Q.atmos as 'high', preset: presetName });
 lumina.sun = atmos.sunLight;
 strata.shadowLight = atmos.sunLight;
-if (q.has('time')) atmos.timeOfDay = Number(q.get('time'));
-atmos.northOffset = Number(q.get('north') ?? 118);
+// a low sun raking across the canyon at about 40 degrees to the main straights: one wall lit, the
+// other throwing long shadows over the road, and the sun in frame on the southbound leg
+if (q.has('time')) atmos.timeOfDay = Number(q.get('time')); else if (presetName === 'goldenHour') atmos.timeOfDay = 18.5;
+atmos.northOffset = Number(q.get('north') ?? 150);
 atmos.exposureBias = Number(q.get('ev') ?? 0.35);
-lumina.gi.intensity = Number(q.get('gi') ?? 1.35);
+lumina.gi.intensity = Number(q.get('gi') ?? 1.6);
+// the car's analytic occluders: long low-sun shadows, a wide soft contact shadow
+lumina.occluders.shadows.sunLength = 12; lumina.occluders.ao.distance = 1.3;
 const lens = flag('lens') ? Lens.install(pipeline, { quality: (q.get('upscale') as 'quality') ?? (Q.lens as 'quality') }) : null;
 if (lens) {
   lens.film.vignette = 0.28; lens.film.grain = 0.04; lens.taa.sharpness = 0.55;
   lens.grading.lut = createLookLut('tealOrange'); lens.grading.lutIntensity = 0.45;
-  lens.grading.contrast = 1.06; lens.grading.saturation = 1.06;
+  // warm highlights, cool lifted shadows, deeper blacks: golden-hour punch through AgX
+  lens.grading.contrast = 1.14; lens.grading.saturation = 1.12; lens.grading.temperature = 0.06;
+  lens.grading.lift.set(-0.012, -0.008, 0.004); lens.grading.gain.set(1.04, 1.0, 0.95);
   lens.motionBlur.enabled = true; lens.dof.enabled = true; lens.dof.autofocus = false; lens.dof.fStop = 4;
 }
 let patina: Patina | null = null;
@@ -144,12 +150,23 @@ const upgradeCar = (car: Car) => patina?.upgrade(car.root, {
 let hero!: Car;
 let vehicle!: Vehicle;
 const heads: Array<{ intensity: number; visible: boolean }> = [];
+const occ: OccluderHandle[] = [];
 let tail: MeshStandardMaterial[] = [];
 const makeHero = (name: string, paint: number) => {
   const prev = vehicle;
-  if (hero) { scene.remove(hero.root); for (const h of heads.splice(0)) lumina.lights.remove(h as never); }
+  if (hero) { scene.remove(hero.root); for (const h of heads.splice(0)) lumina.lights.remove(h as never); for (const o of occ.splice(0)) lumina.occluders.remove(o); }
   hero = lib.make(name, { paint });
-  hero.markMoving();
+  // the moving car is not voxelised (luminaDynamic stamps a hard-edged box into the AO); instead
+  // two rounded capsules along the body and a cabin sphere give a soft contact shadow + sun shadow
+  hero.root.traverse((o) => { if ((o as Mesh).isMesh) o.userData.luminaIgnore = true; });
+  {
+    hero.root.updateMatrixWorld(true);
+    const b = new Box3().setFromObject(hero.root), sz = b.getSize(new Vector3()), c = b.getCenter(new Vector3());
+    const hl = sz.x / 2, hw = sz.z / 2, r = Math.min(hw * 0.62, sz.y * 0.36);
+    const y = b.min.y + Math.max(r, sz.y * 0.4);
+    for (const zs of [-1, 1]) occ.push(lumina.occluders.add({ type: 'capsule', parent: hero.root, position: [c.x - hl + r * 1.1, y, c.z + zs * (hw - r * 0.95)], end: [c.x + hl - r * 1.1, y, c.z + zs * (hw - r * 0.95)], radius: r }));
+    occ.push(lumina.occluders.add({ type: 'capsule', parent: hero.root, position: [c.x - hl * 0.35, b.min.y + sz.y * 0.68, c.z], end: [c.x + hl * 0.15, b.min.y + sz.y * 0.68, c.z], radius: Math.min(hw * 0.7, sz.y * 0.3) }));
+  }
   upgradeCar(hero);
   scene.add(hero.root);
   atmos.probeHidden.push(hero.root);
@@ -230,8 +247,11 @@ function lapUpdate() {
 
 // ------------------------------------------------------------------------------------------ UI
 const atmosKeys = ['clouds', 'cloudShadows', 'aerial', 'fog', 'shafts', 'rain', 'splashes', 'wetness'] as const;
+let storm = presetName === 'storm';
 let atmosOn = flag('atmos'), patinaOn = !!patina, strataOn = flag('strata');
-const setAtmos = (on: boolean) => { atmosOn = on; for (const k of atmosKeys) if (k in atmos.features) (atmos.features as Record<string, boolean>)[k] = on; if (atmos.bloom) atmos.bloom.enabled = on; };
+// cloud shadows only with the storm: a golden-hour sun 8 degrees up reaches the canyon through
+// kilometres of cloud layer, so with them on the sun is nearly always blocked and the scene goes flat
+const setAtmos = (on: boolean) => { atmosOn = on; for (const k of atmosKeys) if (k in atmos.features) (atmos.features as Record<string, boolean>)[k] = on && (k !== 'cloudShadows' || storm); if (atmos.bloom) atmos.bloom.enabled = on; };
 const setPatina = (on: boolean) => { patinaOn = on; for (const [o, a, b] of swaps) o.material = on ? b : a; if (patina) patina.decals.enabled = on; };
 const setStrata = (on: boolean) => { strataOn = on; rocks.setStrata(on); };
 setAtmos(atmosOn); setStrata(strataOn);
@@ -272,15 +292,15 @@ const hud = createHud({
   onPaint: (i) => { paintIdx = i; makeHero(hero.model, i); },
   onTime: (h) => { atmos.timeOfDay = h; },
   onPreset: (p) => {
-    if (p === 'storm') { storm = !storm; atmos.applyPreset(storm ? 'storm' : basePreset, storm ? 10 : 6, false); return storm; }
-    storm = false; basePreset = p as AtmosPresetName; atmos.applyPreset(basePreset, 4, true); return false;
+    if (p === 'storm') { storm = !storm; atmos.applyPreset(storm ? 'storm' : basePreset, storm ? 10 : 6, false); setAtmos(atmosOn); return storm; }
+    storm = false; basePreset = p as AtmosPresetName; atmos.applyPreset(basePreset, 4, true); setAtmos(atmosOn); return false;
   },
   onAutopilot: () => { autopilotOn = !autopilotOn; hud.setAutopilot(autopilotOn); },
   onMute: () => { audio.start(); audio.setMuted(!audio.muted); hud.setMuted(audio.muted); },
   touch: flag('touch', matchMedia('(pointer: coarse)').matches),
   input,
 });
-let storm = presetName === 'storm', basePreset: AtmosPresetName = presetName === 'storm' ? 'goldenHour' : presetName;
+let basePreset: AtmosPresetName = presetName === 'storm' ? 'goldenHour' : presetName;
 hud.syncShot(userCam);
 
 // advanced GUI
@@ -345,7 +365,7 @@ demo.start((dt) => {
   // lamps: brake lights flare; headlights after sunset
   const brake = vehicle.braking || lastCtl.brake > 0.1;
   for (const m of tail) m.emissiveIntensity = (m.userData.base as number) * (brake ? 4.5 : 1);
-  const night = Math.max(0, Math.min(1, (0.12 - atmos.sunDirection.y) / 0.14));
+  const night = Math.max(0, Math.min(1, (0.03 - atmos.sunDirection.y) / 0.08));
   for (const h of heads) { h.intensity = 2600 * night; h.visible = night > 0.01; }
 
   // dust, tyre smoke, skid marks
@@ -371,7 +391,7 @@ demo.start((dt) => {
   rig.update(dt, vehicle);
   if (rig.cut) { lens?.reset(); rig.cut = false; }
   if (lens) {
-    lens.motionBlur.shutter = 0.2 + 0.45 * Math.min(1, sp / 55);
+    lens.motionBlur.shutter = 0.2 + 0.45 * Math.min(1, sp / 42);
     lens.dof.enabled = rig.mode === 'cinematic';
     lens.dof.focusDistance = camera.position.distanceTo(rig.focus);
     lens.dof.fStop = rig.mode === 'cinematic' ? 2.8 : 5.6;

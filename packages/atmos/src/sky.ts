@@ -279,6 +279,44 @@ vec3 starField(vec3 dWorld) {
   return (s * 2e-6 + vec3(0.62, 0.68, 0.85) * mw * uMilkyWay * 6e-4) * uSunE.x / 30.0;
 }
 
+// High cirrus: a thin 2D ice-cloud shell at uCirrusAlt, fibrous strands stretched along the wind
+// and domain-warped, single scattering with a forward-peaked ice phase. Returns (radiance, alpha).
+uniform float uCirrus;      // coverage 0..1 (0 = off)
+uniform float uCirrusAlt;   // km
+float cirrusDensity(vec2 w) {
+  vec2 ax = uWindDir, ay = vec2(-ax.y, ax.x);
+  vec2 q = vec2(dot(w, ax), dot(w, ay));
+  vec4 lo = texture(tWeather, q / vec2(160.0, 90.0) + 0.43);
+  vec2 warp = (texture(tWeather, q / vec2(55.0, 30.0) + 0.17, 1.0).rb - 0.5) * vec2(18.0, 7.0);
+  // soft, brush-stroke strands (mip-biased so they never alias into contour lines)
+  float fib = texture(tWeather, (q + warp) / vec2(70.0, 9.0) + 0.71, 1.5).r;
+  float fine = texture(tWeather, (q + warp * 0.4) / vec2(22.0, 2.5) + 0.29, 1.0).b;
+  float patches = smoothstep(0.72 - uCirrus * 0.6, 0.97, lo.r * 0.7 + lo.a * 0.3);
+  float strands = smoothstep(0.3, 0.8, fib) * (0.55 + 0.45 * smoothstep(0.25, 0.75, fine));
+  return patches * strands;
+}
+vec4 cirrusLayer(vec3 ro, vec3 d) {
+  if (uCirrus <= 0.001 || d.y <= 0.0 || uCloudsReady < 0.5) return vec4(0.0);
+  float rc = RG + uCirrusAlt;
+  float t = raySphereFar(ro, d, rc);
+  vec3 p = ro + d * t;
+  float dens = cirrusDensity(p.xz + uCamXZ + uWind.xz * 2.5);
+  if (dens <= 0.0) return vec4(0.0);
+  // optical depth of a ~300 m ice layer along the slant path (thin: tau stays < ~0.6)
+  float tau = dens * 0.8 / max(d.y, 0.12);
+  float a = (1.0 - exp(-tau)) * smoothstep(0.0, 0.06, d.y);
+  vec3 up = p / rc;
+  vec3 Es = uSunE * atmoTransmittance(tTransmittance, rc, dot(up, uSunDir)) * (hitGround(p, uSunDir) > 0.0 ? 0.0 : 1.0);
+  vec3 Em = uMoonE * atmoTransmittance(tTransmittance, rc, dot(up, uMoonDir)) * (hitGround(p, uMoonDir) > 0.0 ? 0.0 : 1.0);
+  float cs = dot(d, uSunDir), cm = dot(d, uMoonDir);
+  // ice crystals: strong forward peak + broad lobe
+  float phS = mix(hgPhase(0.8, cs), hgPhase(0.15, cs), 0.6);
+  float phM = mix(hgPhase(0.8, cm), hgPhase(0.15, cm), 0.6);
+  vec3 amb = texture(tAmbient, vec2(0.25, 0.5)).rgb;
+  vec3 Lc = Es * phS + Em * phM + amb * 0.6;
+  return vec4(Lc, a);
+}
+
 vec3 moonDisc(vec3 d) {
   vec3 m = uMoonDir;
   float cr = uMoonRadius;
@@ -315,6 +353,10 @@ void main() {
   L += uCityGlow * (exp(-horiz * 9.0) * 0.8 + exp(-horiz * 2.5) * 0.2);
   // lightning sky flash
   L += uFlash * vec3(0.75, 0.8, 1.0) * (0.25 + 0.75 * max(dot(d, normalize(uFlashPos)), 0.0));
+
+  // high cirrus (behind the volumetric clouds, which the composite lays over the sky)
+  vec4 ci = tG < 0.0 ? cirrusLayer(ro, d) : vec4(0.0);
+  L += ci.a * (ci.rgb * T - 0.1 * L);
 
   if (tG > 0.0) {
     // ground below the horizon: lit albedo, attenuated towards the camera
@@ -361,12 +403,12 @@ void main() {
     float x = clamp((1.0 - cs) / (1.0 - uSunCos), 0.0, 1.0);
     float limb = 1.0 - 0.55 * (1.0 - sqrt(1.0 - x));
     float edge = 1.0 - smoothstep(0.85, 1.0, x);
-    L += min(uSunE * T * uSunRadiance * limb * edge, vec3(60000.0));
+    L += min(uSunE * T * uSunRadiance * limb * edge, vec3(60000.0)) * (1.0 - ci.a);
   }
   float starVis = uStars * (1.0 - smoothstep(uStarFade * 0.15, uStarFade, skyLum));
   if (tG < 0.0) {
-    if (starVis > 0.0) L += starField(d) * T * starVis;
-    L += moonDisc(d) * T;
+    if (starVis > 0.0) L += starField(d) * T * starVis * (1.0 - ci.a);
+    L += moonDisc(d) * T * (1.0 - ci.a * 0.7);
   }
   gl_FragColor = vec4(L, 1.0);
   gNormalRoughness = vec4(0.0, 0.0, 0.0, 1.0);

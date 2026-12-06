@@ -124,8 +124,12 @@ Each crowd mesh carries a core `VelocityProvider` (`userData.nextgenVelocity`) w
 Lens (or any effect with `needsVelocity`) every walking agent therefore gets exact per-vertex
 vectors, including limb motion; previously crowds had camera-only vectors and left short trails
 under TAA. The previous-record range is uploaded only on frames the velocity buffer actually draws
-the crowd (32 bytes per visible agent). Disable with `crowd.motionVectors = false` (the potato
-quality tier does).
+the crowd (32 bytes per visible agent). Disable with `crowd.motionVectors = false`. The velocity
+draw skins every agent again, which matters on weak GPUs. On a Radeon 610M iGPU with Lens, at the
+medium tier at 1280×720, it cost +12.5 ms for all LODs, +5 ms for LOD0-2 and +1 ms for LOD0-1.
+`crowd.motionVectorLods` limits it to near LODs; the tiers use 2/2/3/4/4 from potato to ultra.
+Distant agents are a few pixels tall, and Lens's clamp handles them without vectors. Before this,
+potato turned crowd motion vectors off entirely, so near agents smeared under TAA.
 
 ### 5. `HordeInstances` (static props / foliage)
 - `horde.createInstances(geometry, material, { capacity, lods, lodDistances, maxDistance, wind, castShadow })`
@@ -139,8 +143,9 @@ quality tier does).
 | | |
 |---|---|
 | `Horde.create({ renderer?, wasmUrl?, pipeline? })` | loads the shared WASM instance (one per page); `pipeline` registers the Horde with `pipeline.registerScalable` so `autoQuality` / `setQualityTier` reach it |
-| `horde.setQualityTier(tier)`, `horde.qualityTier`, `HORDE_TIERS` | potato/low/medium/high/ultra: `lodScale` ×0.45/0.65/0.85/1/1.25, `shadowLength` ×0/0.5/1/1/1, motion vectors off on potato; applied on top of the values you set and to crowds/instances created later |
-| `crowd.motionVectors` | default `true`; per-vertex motion vectors through core's velocity buffer |
+| `horde.setQualityTier(tier)`, `horde.qualityTier`, `HORDE_TIERS` | potato/low/medium/high/ultra: `lodScale` ×0.45/0.65/0.85/1/1.25, `shadowLength` ×0/0.5/1/1/1, `motionVectorLods` 2/2/3/4/4, `simLod` (reduced-rate simulation distances) ×0.5/0.75/1/1/1, `shadowLods` 4 everywhere. Tiers apply on top of the values found when the first tier is applied, and also to crowds and instances created later. Set crowd params **before** `pipeline.autoQuality()` / `setQualityTier()`. |
+| `crowd.motionVectors`, `crowd.motionVectorLods` | default `true` / 4; per-vertex motion vectors through core's velocity buffer, only for LODs below `motionVectorLods` |
+| `crowd.shadowLods` | default 4; only LODs below it cast shadows. Tiers leave it at 4: at potato it saved under 1 ms on the iGPU, and dropping LOD3 casters made the overall image visibly brighter (+8/255 mean luma) at the moment the tier changed |
 | `horde.createArchetype(gltf, opts)` | opts: `height`, `clips`, `fps`, `rotateY`, `tint`, `lods` (1–4), `lodLevels`, `lodDistances`, `castShadow`, `locomotion {idle, walk, run, walkSpeed, runSpeed}`, `actions [{clip, loop, min, max, weight}]`, `radius`, `precision`, `material(m, part)` hook |
 | `horde.createCrowd(archetypes, { capacity, bounds, cellSize, flowCellSize, simRate, substeps })` | up to 8 archetypes per crowd |
 | `crowd.spawn({ position, heading, tint, scale, archetype, speed, radius, behavior })` → id | `despawn`, `teleport`, `warpToGoal`, `setBehavior`, `setGoal(id, p, flowField?)`, `play(id, clip, {fade, loop, rate, duration})`, `stop`, `lookAt`, `setTint`, `setHighlight`, `setSpeed`, `getPosition`, `getBehavior`, `archetypeOf` |

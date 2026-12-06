@@ -5,7 +5,10 @@
  * Per-object flags (object.userData):
  *   luminaIgnore          skip this object and its children entirely
  *   luminaDynamic         not voxelised; stamped every frame as an analytic proxy
- *                         (box from geometry bounds, or sphere for SphereGeometry)
+ *                         (rounded box from geometry bounds lifted by the estimated ground
+ *                         clearance, or sphere for SphereGeometry)
+ *   luminaProxyLift       dynamic box proxies: ground clearance (local units) overriding the
+ *                         estimate (0 for crates / boxes that sit flat)
  *   luminaProxyGeometry   BufferGeometry voxelised instead of the render geometry
  *                         (use for Strata virtual geometry, instanced crowds, high-poly cars)
  *   luminaAlbedo          Color / hex overriding the material albedo used for bounce light
@@ -41,6 +44,33 @@ export interface DynamicProxy {
   center: Vector3; // local
   halfExtents: Vector3; // local
   radius: number; // local (sphere)
+  /** box: corner rounding radius (local units) of the soft core shape */
+  rounding: number;
+}
+
+/**
+ * Shape of a dynamic box proxy: the bounding box is a poor stand-in for e.g. a car (wheels reach
+ * the ground, the body does not), so the proxy is a rounded "core" box lifted off the bottom by an
+ * estimated ground clearance (override: `userData.luminaProxyLift`, local units). Ground under the
+ * object then lies *outside* the proxy and gets soft occlusion instead of a hard-edged footprint.
+ * Clearance = 40th percentile of the per-column lowest vertex over an 8x8 footprint grid.
+ */
+function proxyLift(geom: BufferGeometry, box: Box3, override: unknown): number {
+  const sy = box.max.y - box.min.y;
+  if (typeof override === 'number') return Math.min(Math.max(override, 0), 0.9 * sy);
+  const pos = geom.getAttribute('position');
+  if (!pos || sy <= 0) return 0;
+  const G = 8, lo = new Float32Array(G * G).fill(Infinity);
+  const sx = Math.max(box.max.x - box.min.x, 1e-6), sz = Math.max(box.max.z - box.min.z, 1e-6);
+  for (let i = 0; i < pos.count; i++) {
+    const gx = Math.min(G - 1, Math.floor(((pos.getX(i) - box.min.x) / sx) * G));
+    const gz = Math.min(G - 1, Math.floor(((pos.getZ(i) - box.min.z) / sz) * G));
+    const k = gz * G + gx;
+    lo[k] = Math.min(lo[k], pos.getY(i) - box.min.y);
+  }
+  const vals = Array.from(lo).filter(Number.isFinite).sort((a, b) => a - b);
+  if (vals.length < 4) return 0;
+  return Math.min(vals[Math.floor(vals.length * 0.4)], 0.35 * sy);
 }
 
 const avgCache = new WeakMap<Texture, Color | null>();
@@ -195,12 +225,19 @@ export function extractScene(root: Object3D): { scene: ExtractedScene; dynamics:
       if (!geom.boundingBox) geom.computeBoundingBox();
       if (!geom.boundingSphere) geom.computeBoundingSphere();
       const sphere = geom.type === 'SphereGeometry' || geom.type === 'IcosahedronGeometry';
+      const bb = geom.boundingBox!;
+      const lift = sphere ? 0 : proxyLift(geom, bb, mesh.userData.luminaProxyLift);
+      const center = sphere ? geom.boundingSphere!.center.clone() : bb.getCenter(new Vector3());
+      const halfExtents = bb.getSize(new Vector3()).multiplyScalar(0.5);
+      center.y += lift * 0.5;
+      halfExtents.y -= lift * 0.5;
       dynamics.push({
         object: mesh,
         sphere,
-        center: sphere ? geom.boundingSphere!.center.clone() : geom.boundingBox!.getCenter(new Vector3()),
-        halfExtents: geom.boundingBox!.getSize(new Vector3()).multiplyScalar(0.5),
+        center,
+        halfExtents,
         radius: geom.boundingSphere!.radius,
+        rounding: 0.35 * Math.min(halfExtents.x, halfExtents.y, halfExtents.z),
       });
       return;
     }
@@ -298,7 +335,8 @@ export function updateProxies(list: DynamicProxy[], mats: Matrix4[], exts: { set
       _v.copy(p.center).applyMatrix4(p.object.matrixWorld);
       _m.compose(_v, _quat, _a.set(1, 1, 1));
       mats[n].copy(_m).invert();
-      exts[n].set(p.halfExtents.x * sx, p.halfExtents.y * sy, p.halfExtents.z * sz, 0);
+      // w <= 0: box, -w = corner rounding (metres)
+      exts[n].set(p.halfExtents.x * sx, p.halfExtents.y * sy, p.halfExtents.z * sz, -p.rounding * Math.min(sx, sy, sz));
     }
     n++;
   }

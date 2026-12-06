@@ -3,7 +3,7 @@
  * shafts, aerial perspective + height fog composite, night (scotopic) shift, then rain on top.
  * Also owns the cloud-shadow map (rendered in prepare()).
  */
-import { Matrix4, Vector2, Vector3, type IUniform, type Texture, type WebGLRenderTarget } from 'three';
+import { HalfFloatType, Matrix4, Vector2, Vector3, type IUniform, type Texture, type WebGLRenderTarget } from 'three';
 import type { Effect, FrameContext } from '@threejs-nextgen/core';
 import { GLSL_COMMON } from '@threejs-nextgen/core';
 import { ATMO_COMMON_GLSL, ATMO_LOOKUP_GLSL, ATMO_UNIFORMS_GLSL, NOISE_GLSL } from './glsl';
@@ -237,31 +237,56 @@ uniform vec2 uLightUv;
 uniform float uLightOn;
 uniform int uSamples;
 uniform float uFrame;
+uniform float uNear;
+uniform float uFar;
+uniform float uFogSigma;     // fog extinction at the camera (1/m)
+uniform float uFogSkyDist;
 out vec4 fragColor;
+float linZ(float d) { float z = d * 2.0 - 1.0; return (2.0 * uNear * uFar) / (uFar + uNear - z * (uFar - uNear)); }
+// Screen-space epipolar shadowing of the fog's key-light in-scattering.
+// The sun ray leaving the fog at view depth s, projected on screen, runs from this pixel (f = 0)
+// to the light (f = 1); at fraction f it is at view depth s / (1 - f). An occluder seen at fraction
+// f with depth zs therefore blocks every fog point with s <= zs (1 - f). So the shadowed part of the
+// view ray is [0, S*], S* = max over the march of zs (1 - f): far geometry does not carve dark
+// ghosts into the fog in front of nearer objects, and a building in front of the sun shadows the
+// fog before it. The shadowed fraction is weighted by fog transmittance (dense fog: near shafts
+// matter most). Clouds on the way to the light dim it by their transmittance.
 void main() {
-  if (uLightOn <= 0.0) { fragColor = vec4(1.0); return; }
+  if (uLightOn <= 0.0) { fragColor = vec4(1.0, 6e4, 0.0, 1.0); return; }
+  float d0 = texture(tDepth, vUv).r;
+  float zp = d0 >= 1.0 ? uFogSkyDist : min(linZ(d0), uFogSkyDist);
   vec2 delta = uLightUv - vUv;
   float dl = length(delta);
   float maxLen = 0.75;
   vec2 stepv = delta * min(1.0, maxLen / max(dl, 1e-4)) / float(uSamples);
-  vec2 uv = vUv + stepv * ign(gl_FragCoord.xy, uFrame);
-  float acc = 0.0, w = 1.0, wsum = 0.0;
+  float jit = ign(gl_FragCoord.xy, uFrame);
+  vec2 uv = vUv + stepv * jit;
+  float fstep = length(stepv) / max(dl, 1e-4);
+  float f = fstep * jit;
+  float S = 0.0, cAcc = 0.0, cW = 0.0;
   for (int i = 0; i < 64; i++) {
     if (i >= uSamples) break;
-    float vis = 0.0;
     if (all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)))) {
       float d = texture(tDepth, uv).r;
-      vis = d >= 1.0 ? texture(tClouds, uv).a : 0.0;
+      if (d >= 1.0) { cAcc += texture(tClouds, uv).a; cW += 1.0; }
+      else S = max(S, linZ(d) * (1.0 - min(f, 1.0)));
     }
-    acc += vis * w;
-    wsum += w;
-    w *= 0.965;
     uv += stepv;
+    f += fstep;
   }
-  // screen-space visibility of the key light along the ray to it (1 = unoccluded); fades to 1 as
-  // the light leaves the screen so off-screen lights never darken the fog
-  float s = acc / max(wsum, 1e-4);
-  fragColor = vec4(mix(1.0, s, uLightOn), 0.0, 0.0, 1.0);
+  // the part of the epipolar line the march did not reach (light far away on screen) holds the fog
+  // nearest the camera: assume what is at the light's own pixel continues to there
+  float fEnd = min(f - fstep * jit, 1.0);
+  vec2 lu = clamp(uLightUv, vec2(0.0), vec2(1.0));
+  if (fEnd < 1.0 && lu == uLightUv) {
+    float d = texture(tDepth, lu).r;
+    if (d < 1.0) S = max(S, linZ(d) * (1.0 - fEnd));
+  }
+  float sg = max(uFogSigma, 1e-6);
+  float frac = (1.0 - exp(-sg * min(S, zp))) / max(1.0 - exp(-sg * zp), 1e-6);
+  float vis = (1.0 - clamp(frac, 0.0, 1.0)) * (cW > 0.0 ? cAcc / cW : 1.0);
+  // fades to 1 as the light leaves the screen so off-screen lights never darken the fog
+  fragColor = vec4(mix(1.0, vis, uLightOn), zp, 0.0, 1.0);
 }`;
 
 const COMPOSITE_FRAG = HEAD + /* glsl */ `
@@ -287,6 +312,8 @@ uniform vec3 uKeyDir;
 uniform vec3 uKeyGround;      // key light colour at ground (after atmosphere)
 uniform float uShaftsOn;
 uniform float uShaftStrength;
+uniform float uNear;
+uniform float uFar;
 uniform vec3 uCityGlow;
 uniform float uNightShift;
 uniform float uExposure;
@@ -335,7 +362,23 @@ void main() {
     float ph = mix(hgPhase(0.65, c), hgPhase(0.1, c), 0.5) * 4.0 * PI;
     // light shafts = the fog's key-light in-scattering modulated by screen-space light visibility
     // (occluders carve dark shafts; nothing is added where the light is unoccluded)
-    float vis = uShaftsOn > 0.5 ? mix(1.0, texture(tShafts, vUv).r, uShaftStrength) : 1.0;
+    float vis = 1.0;
+    if (uShaftsOn > 0.5) {
+      // depth-aware (bilateral) 3x3 upsample of the quarter-res, jittered shaft buffer: hides the
+      // IGN noise and keeps the lit fog behind a silhouette from bleeding onto the silhouette
+      vec2 ts = 1.0 / vec2(textureSize(tShafts, 0));
+      float zc = sky ? uFogSkyDist : min(linearizeDepth(d, uNear, uFar), uFogSkyDist);
+      vec2 base = (floor(vUv / ts) + 0.5) * ts;
+      float sv = 0.0, sw = 0.0;
+      for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+        vec2 tuv = base + vec2(float(i), float(j)) * ts;
+        vec2 sh = texture(tShafts, tuv).rg;
+        vec2 o = (tuv - vUv) / ts;
+        float w = exp(-dot(o, o) * 0.6) * exp(-abs(sh.y - zc) / max(zc, 1e-3) * 12.0) + 1e-5;
+        sv += sh.x * w; sw += w;
+      }
+      vis = mix(1.0, sv / sw, uShaftStrength);
+    }
     vec3 fogL = (ambU * 0.8 + ambL * 0.35) + uKeyGround * shadow * ph * 0.25 * vis + uCityGlow * 0.35 + uFlash * 0.15;
     col = col * fogT + fogL * (1.0 - fogT);
   }
@@ -422,7 +465,7 @@ export class AtmosComposite implements Effect {
   constructor(private readonly U: Record<string, IUniform>, private readonly rain: RainSystem | null) {
     this.march = makeRT(1, 1, { count: 2, filter: 'linear' });
     this.hist = [makeRT(1, 1, { count: 2 }), makeRT(1, 1, { count: 2 })];
-    this.shaftsRT = makeRT(1, 1);
+    this.shaftsRT = makeRT(1, 1, { type: HalfFloatType, filter: 'nearest' });
     const all = (extra: Record<string, IUniform>) => ({ ...U, ...extra });
     this.marchPass = new Pass(
       CLOUD_MARCH_FRAG,
@@ -441,7 +484,8 @@ export class AtmosComposite implements Effect {
     });
     this.shaftsPass = new Pass(SHAFTS_FRAG, {
       tDepth: { value: null }, tClouds: { value: null }, uLightUv: { value: new Vector2() }, uLightOn: { value: 0 },
-      uSamples: { value: 32 }, uFrame: { value: 0 },
+      uSamples: { value: 32 }, uFrame: { value: 0 }, uNear: { value: 0.1 }, uFar: { value: 1000 },
+      uFogSigma: { value: 0.001 }, uFogSkyDist: U.uFogSkyDist,
     });
     this.compositePass = new Pass(
       COMPOSITE_FRAG,
@@ -450,7 +494,7 @@ export class AtmosComposite implements Effect {
         tCloudShadow: { value: this.cloudShadow.texture },
         uInvViewProj: { value: new Matrix4() }, uCamPos: { value: new Vector3() },
         uCloudsOn: { value: 1 }, uAerialOn: { value: 1 }, uAerialScale: { value: 1 }, uFogOn: { value: 1 },
-        uShaftsOn: { value: 1 }, uShaftStrength: { value: 0.85 }, uNightShift: { value: 0.7 },
+        uShaftsOn: { value: 1 }, uShaftStrength: { value: 0.85 }, uNightShift: { value: 0.7 }, uNear: { value: 0.1 }, uFar: { value: 1000 },
       }),
     );
     this.shadowPass = new Pass(CLOUD_SHADOW_FRAG, all({ uExtentKm: { value: 12 } }));
@@ -566,6 +610,10 @@ export class AtmosComposite implements Effect {
       su.tClouds.value = clouds.textures[0];
       su.uSamples.value = this.shaftSamples;
       su.uFrame.value = ctx.frame;
+      su.uNear.value = ctx.near;
+      su.uFar.value = ctx.far;
+      const k = U.uFogFalloff.value as number;
+      su.uFogSigma.value = (U.uFogDensity.value as number) * Math.exp(-k * Math.max(ctx.cameraPosition.y - (U.uFogHeight.value as number), -50));
       if (shaftsOn) this.shaftsPass.render(renderer, this.shaftsRT);
     }
 
@@ -583,6 +631,8 @@ export class AtmosComposite implements Effect {
     cu.uFogOn.value = s.fog ? 1 : 0;
     cu.uShaftsOn.value = shaftsOn ? 1 : 0;
     cu.uShaftStrength.value = this.shaftStrength;
+    cu.uNear.value = ctx.near;
+    cu.uFar.value = ctx.far;
     cu.uNightShift.value = s.nightShift;
     this.compositePass.render(renderer, output);
 

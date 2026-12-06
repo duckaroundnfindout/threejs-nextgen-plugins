@@ -193,6 +193,7 @@ export {
   QUALITY_TIERS,
   QualityGovernor,
   detectGpuTier,
+  tierRenderScale,
   type QualityTier,
   type QualityScalable,
   type GpuTierInfo,
@@ -200,6 +201,7 @@ export {
   type QualityGovernorStats,
 } from './quality';
 export { GpuFrameTimer } from './gputimer';
+export { SlowGpuEffect, type SlowGpuOptions } from './debug';
 
 // ---------------------------------------------------------------------------------------------
 // Shared GLSL

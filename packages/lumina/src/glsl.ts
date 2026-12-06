@@ -55,22 +55,37 @@ vec4 lRadRaw(int c, vec3 p) {
   ${range(C).map((c) => `if (c == ${c}) return textureLod(uRad${c}, uvw, 0.0);`).join('\n  ')}
   return vec4(0.0);
 }
+// Analytic proxies (luminaDynamic): spheres, or rounded "core" boxes (w <= 0, -w = rounding).
+// A ray that starts on / inside a proxy (the receiver is the proxied object itself, whose render
+// surface never matches the proxy) ignores that proxy: lProxyBegin() sets the per-ray skip mask.
+int gProxySkip = 0;
+float lProxySD(int i, vec3 p) {
+  vec3 q = (uProxyMat[i] * vec4(p, 1.0)).xyz;
+  vec4 e = uProxyExt[i];
+  if (e.w > 0.5) return length(q) - e.x;
+  float r = -e.w;
+  vec3 b = abs(q) - e.xyz + r;
+  return length(max(b, 0.0)) + min(max(b.x, max(b.y, b.z)), 0.0) - r;
+}
+void lProxyBegin(vec3 P) {
+  gProxySkip = 0;
+  for (int i = 0; i < MAX_PROXIES; i++) {
+    if (i >= uNumProxies) break;
+    if (lProxySD(i, P) < 0.06) gProxySkip |= 1 << i;
+  }
+}
 float lProxyDF(vec3 p) {
   float d = 1e5;
   for (int i = 0; i < MAX_PROXIES; i++) {
     if (i >= uNumProxies) break;
-    vec3 q = (uProxyMat[i] * vec4(p, 1.0)).xyz;
-    vec4 e = uProxyExt[i];
-    float di;
-    if (e.w > 0.5) di = length(q) - e.x;
-    else {
-      vec3 b = abs(q) - e.xyz;
-      di = length(max(b, 0.0)) + min(max(b.x, max(b.y, b.z)), 0.0);
-    }
-    d = min(d, di);
+    if (((gProxySkip >> i) & 1) != 0) continue;
+    d = min(d, lProxySD(i, p));
   }
   return d;
 }
+// Proxies are coarse stand-ins: their shadows get a minimum penumbra (tan) instead of the sun's
+// razor-thin one, so a box proxy reads as a soft blob rather than a hard-edged rectangle.
+#define LUMINA_PROXY_TAN 0.08
 // Distance to the nearest surface, biased so that 0 ~ "on the surface": a sampled UDF never
 // reaches 0 between voxel centres, it bottoms out around half a voxel.
 float lSceneDist(int c, vec3 p) {
@@ -105,6 +120,7 @@ float lSoftShadow(vec3 P, vec3 N, vec3 L, float tanA, float maxT, float normalBi
   int c0 = lCascade(P);
   if (c0 < 0) return 1.0;
   float v0 = uCasMin[c0].w;
+  lProxyBegin(P);
   vec3 ro = P + N * (v0 * normalBias);
   float t = v0 * startBias;
   float res = 1.0;
@@ -115,9 +131,9 @@ float lSoftShadow(vec3 P, vec3 N, vec3 L, float tanA, float maxT, float normalBi
     float v = uCasMin[c].w;
     float raw = lDFRaw(c, p);
     float dp = lProxyDF(p);
-    float d = min(raw - 0.5 * v, dp);
     // a truncated field says nothing beyond trunc: do not let "far" darken long rays
-    if (raw < LUMINA_TRUNC * v * 0.95 || dp < raw) res = min(res, d / (t * tanA));
+    if (raw < LUMINA_TRUNC * v * 0.95) res = min(res, (raw - 0.5 * v) / (t * tanA));
+    res = min(res, dp / (t * max(tanA, LUMINA_PROXY_TAN)));
     if (res < 0.0) break;
     t += max(min(lStepDist(c, p, raw) + 0.5 * v, dp + 0.5 * v), 0.4 * v);
     if (t > maxT) break;
@@ -134,6 +150,7 @@ float lSoftShadowTo(vec3 P, vec3 N, vec3 dir, float maxT, float tanA) {
   int c0 = lCascade(P);
   if (c0 < 0) return 1.0;
   float v0 = uCasMin[c0].w;
+  lProxyBegin(P);
   vec3 ro = P + N * v0;
   float t = v0 * 0.75;
   if (maxT <= t) return 1.0;
@@ -145,8 +162,8 @@ float lSoftShadowTo(vec3 P, vec3 N, vec3 dir, float maxT, float tanA) {
     float v = uCasMin[c].w;
     float raw = lDFRaw(c, p);
     float dp = lProxyDF(p);
-    float d = min(raw - 0.5 * v, dp);
-    if (raw < LUMINA_TRUNC * v * 0.95 || dp < raw) res = min(res, d / (t * tanA));
+    if (raw < LUMINA_TRUNC * v * 0.95) res = min(res, (raw - 0.5 * v) / (t * tanA));
+    res = min(res, dp / (t * max(tanA, LUMINA_PROXY_TAN)));
     if (res < 0.0) break;
     t += max(min(lStepDist(c, p, raw) + 0.5 * v, dp + 0.5 * v), 0.4 * v);
     if (t > maxT) break;
@@ -158,6 +175,7 @@ float lSoftShadowTo(vec3 P, vec3 N, vec3 dir, float maxT, float tanA) {
 
 // Distance to the first surface along a ray (-1 if none within tMax / the volume).
 float lTraceDist(vec3 ro, vec3 rd, float t0, float tMax) {
+  lProxyBegin(ro);
   float t = t0;
   for (int i = 0; i < 24; i++) {
     vec3 p = ro + rd * t;
@@ -182,6 +200,7 @@ vec4 lTraceRadiance(vec3 ro, vec3 rd, float t0, float tMax, float coneTan) {
   return lTraceHit(ro, rd, t0, tMax, coneTan, th);
 }
 vec4 lTraceHit(vec3 ro, vec3 rd, float t0, float tMax, float coneTan, out float tHit) {
+  lProxyBegin(ro);
   float t = t0;
   tHit = -1.0;
   for (int i = 0; i < TRACE_STEPS; i++) {

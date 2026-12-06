@@ -52,12 +52,27 @@ export interface UpdateOptions {
  * Per-tier settings applied by `setQualityTier` (multiplied into each crowd's / instance set's
  * own LOD scale as configured when the tier is first applied).
  */
-export const HORDE_TIERS: Record<QualityTier, { lodScale: number; motionVectors: boolean; shadowLength: number }> = {
-  potato: { lodScale: 0.45, motionVectors: false, shadowLength: 0 },
-  low: { lodScale: 0.65, motionVectors: true, shadowLength: 0.5 },
-  medium: { lodScale: 0.85, motionVectors: true, shadowLength: 1 },
-  high: { lodScale: 1, motionVectors: true, shadowLength: 1 },
-  ultra: { lodScale: 1.25, motionVectors: true, shadowLength: 1 },
+export interface HordeTierSettings {
+  /** Multiplies LOD distances. */
+  lodScale: number;
+  /** Crowd motion vectors (only drawn when a consumer such as Lens TAA asks for them). */
+  motionVectors: boolean;
+  /** LODs below this index write motion vectors (`crowd.motionVectorLods`). */
+  motionVectorLods: number;
+  /** Multiplies the off-screen shadow-caster reach (`params.shadowLength`). */
+  shadowLength: number;
+  /** LODs below this index cast shadows (`crowd.shadowLods`). */
+  shadowLods: number;
+  /** Multiplies the reduced-rate simulation distances (`params.simLodNear` / `simLodFar`). */
+  simLod: number;
+}
+
+export const HORDE_TIERS: Record<QualityTier, HordeTierSettings> = {
+  potato: { lodScale: 0.45, motionVectors: true, motionVectorLods: 2, shadowLength: 0, shadowLods: 4, simLod: 0.5 },
+  low: { lodScale: 0.65, motionVectors: true, motionVectorLods: 2, shadowLength: 0.5, shadowLods: 4, simLod: 0.75 },
+  medium: { lodScale: 0.85, motionVectors: true, motionVectorLods: 3, shadowLength: 1, shadowLods: 4, simLod: 1 },
+  high: { lodScale: 1, motionVectors: true, motionVectorLods: 4, shadowLength: 1, shadowLods: 4, simLod: 1 },
+  ultra: { lodScale: 1.25, motionVectors: true, motionVectorLods: 4, shadowLength: 1, shadowLods: 4, simLod: 1 },
 };
 
 export class Horde implements QualityScalable {
@@ -73,7 +88,7 @@ export class Horde implements QualityScalable {
   private readonly raycaster = new Raycaster();
   private tier: QualityTier | null = null;
   /** User LOD scales / shadow reach captured before the first tier was applied (tiers multiply them). */
-  private readonly baseLod = new WeakMap<object, { lod: number; shadow: number }>();
+  private readonly baseLod = new WeakMap<object, { lod: number; shadow: number; simNear: number; simFar: number }>();
 
   private constructor(wasm: HordeWasm, floatLinear: boolean) {
     this.wasm = wasm;
@@ -105,16 +120,23 @@ export class Horde implements QualityScalable {
     if (!this.tier) return;
     const t = HORDE_TIERS[this.tier];
     let b = this.baseLod.get(c);
-    if (!b) { b = { lod: c.params.lodScale, shadow: c.params.shadowLength }; this.baseLod.set(c, b); }
+    if (!b) {
+      b = { lod: c.params.lodScale, shadow: c.params.shadowLength, simNear: c.params.simLodNear, simFar: c.params.simLodFar };
+      this.baseLod.set(c, b);
+    }
     c.params.lodScale = b.lod * t.lodScale;
     c.params.shadowLength = b.shadow * t.shadowLength;
+    c.params.simLodNear = b.simNear * t.simLod;
+    c.params.simLodFar = b.simFar * t.simLod;
     c.motionVectors = t.motionVectors;
+    c.motionVectorLods = t.motionVectorLods;
+    c.shadowLods = t.shadowLods;
   }
 
   private applyTierInstances(i: HordeInstances): void {
     if (!this.tier) return;
     let b = this.baseLod.get(i);
-    if (!b) { b = { lod: i.lodScale, shadow: 0 }; this.baseLod.set(i, b); }
+    if (!b) { b = { lod: i.lodScale, shadow: 0, simNear: 0, simFar: 0 }; this.baseLod.set(i, b); }
     i.lodScale = b.lod * HORDE_TIERS[this.tier].lodScale;
   }
 

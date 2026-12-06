@@ -11,8 +11,8 @@
  *   test=lineup|orient|xfade                    close-up correctness checks
  *   lens=1 upscale=quality|native|...  Lens TAA/upscaling on top (crowd motion vectors)
  *   lensdebug=velocity|trust|reactive   mv=0  crowd motion vectors off (A/B ghosting)
- *   auto=60          pipeline.autoQuality({ targetFps: 60 }) (GPU tier detection + governor)
- *   tier=potato|low|medium|high|ultra   fixed quality tier
+ *   quality=auto|potato|low|medium|high|ultra|off   fps=60 slowgpu=N qtrace=1 (shared/quality.ts;
+ *                    default auto = pipeline.autoQuality at 60 fps; legacy tier=<tier> auto=<fps>)
  */
 import { CameraHelper, PCFShadowMap, PerspectiveCamera, Vector2, Vector3, type Material, type Mesh } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
@@ -20,6 +20,7 @@ import { NextGenPipeline, patchMaterialForGBuffer, type QualityTier } from '@thr
 import { Horde, type Behavior, type HordeCrowd } from '@threejs-nextgen/horde';
 import { Lens, type LensQuality } from '@threejs-nextgen/lens';
 import { createDemo } from '../shared/demo';
+import { setupQuality } from '../shared/quality';
 import { buildPlaza, PLAZA_R } from './scene';
 import { NaiveCrowd } from './naive';
 
@@ -315,16 +316,6 @@ function bench(seconds: number): Promise<Record<string, number>> {
   );
 }
 if (!flag('mv', true)) crowd.motionVectors = false;
-// quality tiers: a fixed tier, or the automatic governor (tier detection + render scale + tiers)
-if (q.get('tier')) pipeline.setQualityTier(q.get('tier') as QualityTier);
-const governor = q.get('auto') ? pipeline.autoQuality({ targetFps: num('auto', 60) }) : null;
-{
-  const fQ = gui.addFolder('Quality governor').close();
-  const qs = { auto: !!governor, targetFps: num('auto', 60), tier: pipeline.qualityTier as QualityTier };
-  fQ.add(qs, 'auto').name('autoQuality').onChange((v: boolean) => pipeline.autoQuality(v ? { targetFps: qs.targetFps } : false));
-  fQ.add(qs, 'targetFps', 30, 240, 1).onChange((v: number) => { if (pipeline.qualityGovernor) pipeline.qualityGovernor.targetFps = v; });
-  fQ.add(qs, 'tier', ['potato', 'low', 'medium', 'high', 'ultra']).name('tier (manual)').onChange((t: QualityTier) => pipeline.setQualityTier(t));
-}
 (window as unknown as Record<string, unknown>).__horde = { horde, crowd, robot, fox, pickAt: (x: number, y: number) => pickAt(new Vector2(x, y)), setFreeze, populate, bench, settings, applyMode };
 
 // ---------------------------------------------------------------------------------------------
@@ -340,6 +331,9 @@ const sunDir = layout.sun.position.clone().normalize();
 crowd.params.shadowX = sunDir.x;
 crowd.params.shadowY = sunDir.y;
 crowd.params.shadowZ = sunDir.z;
+// quality: ?quality=auto (default) | potato..ultra (legacy: tier=..., auto=<fps>); after the crowd
+// params above, because Horde's tiers multiply the values found when the first tier is applied
+setupQuality(demo, pipeline, { default: (q.get('tier') as QualityTier | null) ?? 'auto', targetFps: num('auto', 60) });
 
 const fCrowd = gui.addFolder('Crowd');
 fCrowd.add(settings, 'count', 1000, 60000, 1000).name('agents').onFinishChange(() => populate(settings.count));
@@ -474,11 +468,4 @@ demo.start((dt) => {
   demo.stat('cullMs', Number(cullAvg.toFixed(2)));
   demo.stat('uploadMs', Number(upAvg.toFixed(2)));
   demo.stat('props', `${s.propsVisible}/${s.props}`);
-  const gv = pipeline.qualityGovernor;
-  if (gv) {
-    demo.stat('tier', gv.tier);
-    demo.stat('scale', Number(pipeline.renderScale.toFixed(2)));
-    demo.stat('gpuMs', Number(gv.stats.gpuMs.toFixed(2)));
-    demo.stat('gov', gv.stats.lastAction);
-  }
 });

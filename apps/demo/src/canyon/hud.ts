@@ -41,6 +41,28 @@ const CSS = `
 .cr-sw { width: 18px; height: 18px; border-radius: 50%; border: 2px solid #ffffff40; padding: 0; }
 .cr-sw.on { border-color: #fff; }
 .mm-pill.storm.on { background: #3a6dff55; border-color: #8fb0ff; }
+.cr-menu { display: none; position: absolute; right: 10px; top: 10px; padding: 9px 14px; font-weight: 650; letter-spacing: .04em; border-radius: 10px; pointer-events: auto; z-index: 9; }
+/* small screens: the dock, option rows and readouts fold behind one Menu button; the driving
+   controls get the bottom of the screen to themselves */
+@media (max-width: 900px) {
+  .cr-menu { display: block; }
+  .mm-ui:not(.cr-open) .mm-right, .mm-ui:not(.cr-open) .mm-dock, .cr-strata, .mm-perf { display: none; }
+  .mm-top { left: 10px; top: 10px; gap: 6px; max-width: calc(100vw - 120px); }
+  .mm-title p { display: none; } .mm-title h1 { font-size: 18px; }
+  .cr-open::before { content: ''; position: absolute; inset: 0; background: #05070cb0; pointer-events: auto; }
+  .cr-open .mm-top { z-index: 8; }
+  .cr-open .mm-right { z-index: 8; top: 56px; left: 8px; right: 8px; bottom: 8px; overflow-y: auto; align-items: stretch; pointer-events: auto; }
+  .cr-open .mm-right .mm-group { flex-wrap: wrap; }
+  .cr-open .mm-dock { z-index: 8; position: static; transform: none; order: 9; flex-wrap: wrap; max-width: none; }
+  .cr-open .mm-card { width: calc(50% - 4px); } .cr-open .mm-compare { width: 100%; }
+  .cr-open .cr-touch, .cr-open .cr-speed, .cr-open .cr-lap, .cr-open .cr-attract { display: none; }
+  .cr-help { display: none; }
+  .cr-lap { top: auto; bottom: calc(10px + 34vh); left: 10px; transform: none; gap: 10px; padding: 5px 10px; }
+  .cr-lap b { font-size: 14px; } .cr-lap span { font-size: 9px; }
+  .cr-speed { right: 12px; bottom: calc(14px + max(34vh, 214px)) !important; } .cr-speed b { font-size: 42px; } .cr-rpm { width: 120px; }
+  .cr-touch { bottom: 8px !important; height: 34vh !important; }
+  .cr-attract { bottom: auto; top: 54px; font-size: 11px; max-width: calc(100vw - 20px); white-space: normal; text-align: center; }
+}
 `;
 
 export function createHud(o: HudOptions) {
@@ -102,6 +124,14 @@ export function createHud(o: HudOptions) {
     '<kbd>1</kbd>–<kbd>5</kbd> toggle plugins · hold <kbd>B</kbd> compare · gamepad: RT/LT, stick, A handbrake, X boost',
   ].join('<br>'));
   root.append(spd, lapEl, attractEl, help);
+  // small screens: one button opens a sheet with everything else (the dock moves inside it)
+  const menu = el('cr-menu mm-glass', 'Menu', 'button') as HTMLButtonElement;
+  const dock = root.querySelector('.mm-dock') as HTMLElement | null;
+  const small = matchMedia('(max-width: 900px)');
+  const syncDock = () => { if (dock) (small.matches && root.classList.contains('cr-open') ? right : root).appendChild(dock); };
+  menu.onclick = () => { const open = root.classList.toggle('cr-open'); menu.textContent = open ? 'Close' : 'Menu'; syncDock(); };
+  small.addEventListener('change', () => { if (!small.matches) { root.classList.remove('cr-open'); menu.textContent = 'Menu'; } syncDock(); });
+  root.appendChild(menu);
   setTimeout(() => help.classList.add('dim'), 14000);
   if (o.touch) { o.input.mountTouch(root); help.style.display = 'none'; spd.style.bottom = 'calc(118px + 38vh)'; }
   const q = (e: HTMLElement, k: string) => e.querySelector(`[data-k="${k}"]`) as HTMLElement;

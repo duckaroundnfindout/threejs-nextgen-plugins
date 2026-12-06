@@ -179,8 +179,58 @@ export class OcclusionMap {
 
 const MAX_LIGHTS = 8;
 
+/**
+ * A local light Atmos can light rain with, in addition to three's Point/SpotLights. Publish an
+ * array of these as `ctx.shared.set('localLights', [...])` (e.g. from a lighting plugin whose
+ * lights are not three.js lights), or push them into `rainSystem.extraLights`.
+ */
+export interface AtmosLocalLight {
+  position: Vector3;
+  /** linear colour; multiplied by `intensity` (candela-like, as for three's PointLight) */
+  color: { r: number; g: number; b: number };
+  intensity: number;
+  /** range in m, 0 / undefined = infinite (inverse square only) */
+  range?: number;
+  /** spot: unit direction the light points to + cone half-angle (rad) */
+  direction?: Vector3;
+  angle?: number;
+}
+
+/** Local-light scattering of a falling drop, shared by streaks and splashes (per vertex). */
+const DROP_LIGHTS_GLSL = /* glsl */ `
+uniform vec4 uLightPos[${MAX_LIGHTS}];   // xyz, w = range (0 = off)
+uniform vec4 uLightCol[${MAX_LIGHTS}];   // rgb * intensity, w = spot cos cutoff (-2 = point)
+uniform vec3 uLightDir[${MAX_LIGHTS}];
+uniform int uNumLights;
+uniform float uLightScale;
+// Radiance a drop at p scatters towards the camera from the nearby lamps. A drop is a tiny lens:
+// most light goes forward (it glints when the lamp is behind it), a little is retro-reflected.
+// Normalised to irradiance x phase / 4pi, then softened (hue kept, saturation reduced) so a sodium
+// lamp gives warm-tinted rain, not orange dashes.
+vec3 dropLocalLight(vec3 p, vec3 vd) {
+  vec3 local = vec3(0.0);
+  for (int i = 0; i < ${MAX_LIGHTS}; i++) {
+    if (i >= uNumLights) break;
+    vec3 dl = uLightPos[i].xyz - p;
+    float d2 = dot(dl, dl);
+    float range = uLightPos[i].w;
+    float att = 1.0 / (d2 + 0.6);
+    if (range > 0.0) { float x = clamp(1.0 - d2 / (range * range), 0.0, 1.0); att *= x * x; }
+    vec3 ld = dl * inversesqrt(max(d2, 1e-4));
+    if (uLightCol[i].w > -1.5) att *= smoothstep(uLightCol[i].w, uLightCol[i].w + 0.08, dot(-ld, uLightDir[i]));
+    float c = dot(vd, ld);   // 1 = lamp straight behind the drop (backlit)
+    float ph = 0.3 + 2.2 * pow(max(c, 0.0), 5.0) + 0.6 * pow(max(-c, 0.0), 12.0);
+    local += uLightCol[i].rgb * att * ph;
+  }
+  local *= 0.45 * uLightScale;
+  float l = dot(local, vec3(0.2126, 0.7152, 0.0722));
+  return mix(local, vec3(l), 0.45);
+}
+`;
+
 const RAIN_VERT = /* glsl */ `
 ${OCCLUSION_GLSL}
+${DROP_LIGHTS_GLSL}
 in vec4 aSeed;
 uniform vec3 uCamPos;
 uniform vec3 uBox;
@@ -190,10 +240,7 @@ uniform float uStreak;
 uniform vec2 uRes;
 uniform float uAmount;
 uniform float uDropWidth;
-uniform vec4 uLightPos[${MAX_LIGHTS}];   // xyz, w = range (0 = off)
-uniform vec4 uLightCol[${MAX_LIGHTS}];   // rgb * intensity, w = spot cos cutoff (-2 = point)
-uniform vec3 uLightDir[${MAX_LIGHTS}];
-uniform int uNumLights;
+uniform float uDefocus;
 out vec2 vQuad;
 out float vAlpha;
 out float vViewZ;
@@ -201,49 +248,40 @@ out vec3 vLocal;
 void main() {
   vQuad = position.xy;
   if (aSeed.w > uAmount) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); vAlpha = 0.0; return; }
-  vec3 vel = uVel * (0.85 + 0.3 * fract(aSeed.w * 7.31));
+  // drop sizes vary ~2x (and big drops fall faster)
+  float sz = 0.6 + 0.8 * fract(aSeed.w * 13.17 + aSeed.x * 3.1);
+  vec3 vel = uVel * (0.8 + 0.25 * sz);
   vec3 p = aSeed.xyz * uBox + vel * uTime;
   vec3 rel = mod(p - uCamPos + uBox * 0.5, uBox) - uBox * 0.5;
   vec3 head = uCamPos + rel;
+  // motion blur: the streak is where the drop travelled while the shutter was open
   vec3 tail = head - vel * uStreak;
   float dist = length(rel);
-  float fade = smoothstep(0.35, 1.2, dist) * (1.0 - smoothstep(uBox.x * 0.38, uBox.x * 0.5, length(rel.xz)));
+  float fade = smoothstep(0.25, 0.9, dist) * (1.0 - smoothstep(uBox.x * 0.36, uBox.x * 0.5, length(rel.xz)));
   fade *= 1.0 - smoothstep(uBox.y * 0.35, uBox.y * 0.5, abs(rel.y));
   fade *= atmosRainExposure(head);
-
-  // point / spot lights near the drop: forward-scattering glints make rain read under lamps
-  vec3 local = vec3(0.0);
-  for (int i = 0; i < ${MAX_LIGHTS}; i++) {
-    if (i >= uNumLights) break;
-    vec3 dl = uLightPos[i].xyz - head;
-    float d2 = dot(dl, dl);
-    float range = uLightPos[i].w;
-    float att = 1.0 / max(d2, 0.25);
-    if (range > 0.0) att *= clamp(1.0 - d2 / (range * range), 0.0, 1.0);
-    vec3 ld = dl * inversesqrt(max(d2, 1e-4));
-    if (uLightCol[i].w > -1.5) {
-      float c = dot(-ld, uLightDir[i]);
-      att *= smoothstep(uLightCol[i].w, uLightCol[i].w + 0.08, c);
-    }
-    vec3 vd = normalize(head - uCamPos);
-    float fwd = 0.35 + 2.5 * pow(max(dot(vd, -ld) * 0.5 + 0.5, 0.0), 6.0);
-    local += uLightCol[i].rgb * att * fwd;
-  }
-  vLocal = local;
+  vec3 vd = normalize(head - uCamPos);
+  vLocal = dropLocalLight(head, vd);
 
   vec4 ch = projectionMatrix * viewMatrix * vec4(head, 1.0);
   vec4 ct = projectionMatrix * viewMatrix * vec4(tail, 1.0);
-  if (ch.w < 0.2 || ct.w < 0.2 || fade <= 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); vAlpha = 0.0; return; }
+  if (ch.w < 0.15 || ct.w < 0.15 || fade <= 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); vAlpha = 0.0; return; }
   vec2 sh = ch.xy / ch.w * 0.5 * uRes;
   vec2 st = ct.xy / ct.w * 0.5 * uRes;
   vec2 dir = st - sh;
   float l = length(dir);
   dir = l > 1e-3 ? dir / l : vec2(0.0, 1.0);
   vec2 perp = vec2(-dir.y, dir.x);
-  // physical width in pixels; clamp to >= 1.2 px and fold the rest into alpha (coverage)
-  float wpx = uDropWidth * projectionMatrix[1][1] * 0.5 * uRes.y / ch.w;
-  float alpha = fade * pow(min(1.0, wpx / 1.2), 0.65) * min(1.0, 2.5 / max(l, 1.0) + 0.6);
-  wpx = max(wpx, 1.2);
+  // physical width in pixels, plus a circle of confusion for drops right in front of the lens
+  float wphys = uDropWidth * sz * projectionMatrix[1][1] * 0.5 * uRes.y / ch.w;
+  float coc = uDefocus * uRes.y / 900.0 / max(ch.w, 0.15);
+  float wpx = max(wphys, 1.0) + coc;
+  // coverage: sub-pixel and defocused drops spread the same energy over more pixels -> fainter
+  float cover = min(1.0, wphys / wpx);
+  // exposure time per pixel: a drop moving L px with diameter d covers a pixel for d / (L + d) of
+  // the shutter, so long streaks are fainter (rain is a faint veil, not white scratches)
+  float expo = clamp(2.5 * max(wphys, 0.6) / (l + max(wphys, 0.6)), 0.0, 1.0);
+  float alpha = fade * pow(cover, 0.45) * mix(0.5, 1.0, expo);
   bool isTail = position.y > 0.5;
   vec2 sp = (isTail ? st + dir * wpx * 0.5 : sh - dir * wpx * 0.5) + perp * position.x * wpx * 0.5;
   vec4 c = isTail ? ct : ch;
@@ -272,21 +310,27 @@ out vec4 fragColor;
 void main() {
   vec2 suv = gl_FragCoord.xy / uRes;
   float sd = atmosLinearDepth(texture(tDepth, suv).r, uNear, uFar);
-  float soft = clamp((sd - vViewZ) / 0.4, 0.0, 1.0);
+  // soft depth test, wider with distance (depth precision and streak thickness grow with z)
+  float soft = clamp((sd - vViewZ) / (0.12 + 0.03 * vViewZ), 0.0, 1.0);
   float across = 1.0 - vQuad.x * vQuad.x;
-  float along = smoothstep(0.0, 0.25, vQuad.y) * (1.0 - smoothstep(0.7, 1.0, vQuad.y) * 0.6);
+  // brighter head (the drop at shutter close), tapering tail
+  float along = smoothstep(0.0, 0.12, vQuad.y) * mix(1.0, 0.45, smoothstep(0.2, 1.0, vQuad.y));
   float a = vAlpha * across * along * soft * uOpacity;
   if (a < 0.002) discard;
-  vec3 behind = textureLod(tBlur, suv, 3.0).rgb;
+  // a drop is a ~160 degree fisheye: it shows mostly the sky / surroundings (ambient), plus a dim,
+  // desaturated version of what is behind it, plus lamp glints
+  vec3 behind = textureLod(tBlur, suv, 4.0).rgb;
+  float lb = dot(behind, vec3(0.2126, 0.7152, 0.0722));
+  behind = mix(behind, vec3(lb), 0.6);
   vec3 amb = texture(tAmbient, vec2(0.25, 0.5)).rgb;
-  // a drop refracts a wide cone of the scene behind/above it: average radiance + lamp glints
-  vec3 L = behind * 0.75 + amb * 3.5 + vLocal * 3.0 + uKeyGround * 0.06;
-  // mostly additive: a thin drop transmits most of what is behind it, so it should never read as a dark speck
-  fragColor = vec4(L * a, a * 0.5);
+  vec3 L = amb * 3.0 + behind * 0.8 + vLocal + uKeyGround * 0.04;
+  // mostly additive with a little occlusion of what is behind: thin drops transmit most light
+  fragColor = vec4(L * a, a * 0.35);
 }`;
 
 const SPLASH_VERT = /* glsl */ `
 ${OCCLUSION_GLSL}
+${DROP_LIGHTS_GLSL}
 in vec4 aSeed;
 uniform vec3 uCamPos;
 uniform float uTime;
@@ -299,6 +343,7 @@ out float vT;
 out float vAlpha;
 out float vViewZ;
 out float vSeed;
+out vec3 vLocal;
 float h1(float n) { return fract(sin(n) * 43758.5453); }
 void main() {
   vQuad = position.xy;
@@ -307,25 +352,40 @@ void main() {
   float t = fract(cyc);
   vT = t;
   vSeed = h1(k * 1.37 + aSeed.x * 91.0);
+  vLocal = vec3(0.0);
   if (aSeed.z > uAmount || uOccRect.w < 0.5) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); vAlpha = 0.0; return; }
-  // random position in a disc around the camera (sqrt for uniform area, biased towards the camera)
+  // random position in a disc around the camera (biased towards the camera)
   float r = uRadius * pow(h1(k * 3.11 + aSeed.x * 47.0), 0.75);
   float a = 6.2831853 * h1(k * 5.77 + aSeed.y * 13.0);
   vec2 xz = uCamPos.xz + vec2(cos(a), sin(a)) * r;
   vec2 uv = vec2((xz.x - uOccRect.x) * uOccRect.z, 1.0 - (xz.y - uOccRect.y) * uOccRect.z);
   float hgt = atmosOccHeightAt(uv);
   if (hgt < -1e5 || any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); vAlpha = 0.0; return; }
-  vec3 base = vec3(xz.x, hgt + 0.005, xz.y);
+  // the occlusion map is a point-sampled heightfield: skip texels on a step (kerbs, roof edges),
+  // where the splash would float in the air or sink into a wall
+  vec2 tx = 1.0 / vec2(textureSize(tOcc, 0));
+  float h2 = max(abs(atmosOccHeightAt(uv + vec2(tx.x, 0.0)) - hgt), abs(atmosOccHeightAt(uv + vec2(0.0, tx.y)) - hgt));
+  if (h2 > 0.12) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); vAlpha = 0.0; return; }
+  vec3 base = vec3(xz.x, hgt + 0.01, xz.y);
   float size = 0.035 + 0.045 * vSeed;
-  // camera-facing (cylindrical) billboard standing on the surface
   vec3 toCam = uCamPos - base;
-  vec3 right = normalize(cross(vec3(0.0, 1.0, 0.0), toCam));
-  vec3 wpos = base + right * position.x * size + vec3(0.0, 1.0, 0.0) * position.y * size * 1.2;
+  float dist = length(toCam);
+  vec3 vdir = toCam / max(dist, 1e-4);
+  // Billboard that stands on the surface when seen from the side and leans back towards the camera
+  // when seen from above, so the crown never collapses to a sliver (steep views) or a flat smear
+  // (grazing views): up = world up tilted away from the camera by the view elevation.
+  vec3 right = normalize(cross(vec3(0.0, 1.0, 0.0), toCam) + vec3(1e-5, 0.0, 0.0));
+  vec3 up = normalize(cross(vdir, right));
+  up = normalize(mix(vec3(0.0, 1.0, 0.0), up, smoothstep(0.35, 0.95, vdir.y)));
+  vec3 wpos = base + right * position.x * size + up * position.y * size * 1.2;
   vec4 c = projectionMatrix * viewMatrix * vec4(wpos, 1.0);
   gl_Position = c;
   vViewZ = c.w;
-  float dist = length(toCam);
-  vAlpha = smoothstep(uRadius, uRadius * 0.6, dist) * smoothstep(0.5, 1.5, dist);
+  // fade with distance, more at grazing angles where far splashes pile up along the horizon
+  float elev = abs(vdir.y);
+  float far = mix(0.45, 1.0, smoothstep(0.03, 0.25, elev)) * uRadius;
+  vAlpha = (1.0 - smoothstep(far * 0.55, far, dist)) * smoothstep(0.5, 1.5, dist);
+  vLocal = dropLocalLight(base + vec3(0.0, 0.05, 0.0), -vdir);
 }`;
 
 const SPLASH_FRAG = /* glsl */ `
@@ -342,11 +402,12 @@ in float vT;
 in float vAlpha;
 in float vViewZ;
 in float vSeed;
+in vec3 vLocal;
 out vec4 fragColor;
 void main() {
   vec2 suv = gl_FragCoord.xy / uRes;
   float sd = atmosLinearDepth(texture(tDepth, suv).r, uNear, uFar);
-  float soft = clamp((sd - vViewZ + 0.05) / 0.15, 0.0, 1.0);
+  float soft = clamp((sd - vViewZ + 0.06) / (0.12 + 0.01 * vViewZ), 0.0, 1.0);
   // crown: droplets thrown out on parabolic arcs + a thin rim at the base
   vec2 q = vec2(vQuad.x, vQuad.y);
   float t = vT;
@@ -363,8 +424,9 @@ void main() {
   float a = clamp(acc + rim * 0.6, 0.0, 1.0) * (1.0 - t * t) * vAlpha * soft * uOpacity * 0.45;
   if (a < 0.003) discard;
   vec3 behind = textureLod(tBlur, suv, 3.0).rgb;
+  behind = mix(behind, vec3(dot(behind, vec3(0.2126, 0.7152, 0.0722))), 0.5);
   vec3 amb = texture(tAmbient, vec2(0.25, 0.5)).rgb;
-  vec3 L = behind * 1.3 + amb * 2.5;
+  vec3 L = behind * 0.9 + amb * 2.5 + vLocal * 1.5;
   fragColor = vec4(L * a, a * 0.3);
 }`;
 
@@ -389,8 +451,15 @@ export class RainSystem {
   readonly splashes: Mesh;
   /** fall speed m/s */
   fallSpeed = 8.5;
-  /** minimum shutter for streak length, s */
-  streak = 1 / 38;
+  /**
+   * Camera shutter (exposure time, s): each streak is the path a drop falls while the shutter is
+   * open, so streak length = fall speed (+ wind) x shutter, projected. 1/60 s gives ~14 cm streaks;
+   * longer shutters give longer, fainter streaks (the same light spread over more pixels).
+   */
+  shutter = 1 / 60;
+  /** @deprecated alias of `shutter` (the minimum exposure time). */
+  get streak(): number { return this.shutter; }
+  set streak(v: number) { this.shutter = v; }
   /**
    * Streaks also span this fraction of the frame interval (smoothed), so at low or uneven frame
    * rates a drop's streak in one frame joins its streak in the next and rain stays continuous
@@ -402,6 +471,12 @@ export class RainSystem {
   private frameDt = 1 / 60;
   dropWidth = 0.003;
   opacity = 0.5;
+  /** Circle of confusion (px at 1 m, 900 px tall frame) for drops right in front of the lens. */
+  defocus = 2.5;
+  /** Scale of the lamp glints in rain and splashes (1 = physical-ish). */
+  lightScale = 1;
+  /** Extra local lights (non-three lights); also read from `ctx.shared.get('localLights')`. */
+  readonly extraLights: AtmosLocalLight[] = [];
   splashesEnabled = true;
   readonly box = new Vector3(26, 16, 26);
   private readonly blurRT: WebGLRenderTarget;
@@ -425,17 +500,20 @@ export class RainSystem {
       uRes: { value: new Vector2(1, 1) }, uNear: { value: 0.1 }, uFar: { value: 1000 }, uCamPos: { value: new Vector3() },
       uTime: { value: 0 }, uAmount: { value: 0 }, uOpacity: { value: this.opacity },
     };
-    this.dropU = {
-      ...this.occlusion.uniforms, ...common,
-      uBox: { value: this.box }, uVel: { value: new Vector3(0, -this.fallSpeed, 0) }, uStreak: { value: this.streak },
-      uDropWidth: { value: this.dropWidth }, uKeyGround: U.uKeyGround, uKeyDir: U.uKeyDir,
+    const lightU = {
       uLightPos: { value: Array.from({ length: MAX_LIGHTS }, () => new Vector4()) },
       uLightCol: { value: Array.from({ length: MAX_LIGHTS }, () => new Vector4()) },
       uLightDir: { value: Array.from({ length: MAX_LIGHTS }, () => new Vector3()) },
       uNumLights: { value: 0 },
+      uLightScale: { value: 1 },
+    };
+    this.dropU = {
+      ...this.occlusion.uniforms, ...common, ...lightU,
+      uBox: { value: this.box }, uVel: { value: new Vector3(0, -this.fallSpeed, 0) }, uStreak: { value: this.shutter },
+      uDropWidth: { value: this.dropWidth }, uKeyGround: U.uKeyGround, uKeyDir: U.uKeyDir, uDefocus: { value: this.defocus },
     };
     this.splashU = {
-      ...this.occlusion.uniforms, ...common, uTime: { value: 0 }, uAmount: { value: 0 },
+      ...this.occlusion.uniforms, ...common, ...lightU, uTime: { value: 0 }, uAmount: { value: 0 },
       uRadius: { value: 16 }, uLife: { value: 0.32 },
     };
     const seeds = new Float32Array(maxDrops * 4);
@@ -473,8 +551,10 @@ export class RainSystem {
     const dt = this.lastTime >= 0 ? time - this.lastTime : 0;
     this.lastTime = time;
     if (dt > 0 && dt < 0.25) this.frameDt += (dt - this.frameDt) * 0.15;
-    this.dropU.uStreak.value = Math.max(this.streak, Math.min(this.frameDt * this.frameBlur, 1 / 12));
+    this.dropU.uStreak.value = Math.max(this.shutter, Math.min(this.frameDt * this.frameBlur, 1 / 12));
     this.dropU.uDropWidth.value = this.dropWidth;
+    this.dropU.uDefocus.value = this.defocus;
+    this.dropU.uLightScale.value = this.lightScale;
     this.dropU.uTime.value = time;
     this.splashU.uAmount.value = this.splashesEnabled ? Math.min(1, amount * 1.3) : 0;
     this.splashU.uTime.value = time;
@@ -492,22 +572,38 @@ export class RainSystem {
         this.lightOrder = new Int32Array(found.length * 2);
       }
     }
-    // partial selection of the MAX_LIGHTS nearest (no allocations)
+    // partial selection of the MAX_LIGHTS nearest (no allocations); indices >= L.length refer to
+    // the extra / shared (non-three) lights
     const cam = ctx.cameraPosition;
-    const L = this.lights, dist = this.lightDist, order = this.lightOrder;
+    const L = this.lights;
+    const shared = ctx.shared.get('localLights') as readonly AtmosLocalLight[] | undefined;
+    const X = this.extraLights;
+    const nx = X.length, ns = Array.isArray(shared) ? shared.length : 0;
+    const total = L.length + nx + ns;
+    if (this.lightDist.length < total) { this.lightDist = new Float32Array(total * 2); this.lightOrder = new Int32Array(total * 2); }
+    const D = this.lightDist, O = this.lightOrder;
+    const ext = (i: number): AtmosLocalLight => (i < nx ? X[i] : shared![i - nx]);
     let n = 0;
-    for (let i = 0; i < L.length; i++) {
-      const d = L[i].getWorldPosition(this.tmp).distanceToSquared(cam);
-      if (n === MAX_LIGHTS && d >= dist[n - 1]) continue;
+    for (let i = 0; i < total; i++) {
+      const d = i < L.length ? L[i].getWorldPosition(this.tmp).distanceToSquared(cam) : ext(i - L.length).position.distanceToSquared(cam);
+      if (n === MAX_LIGHTS && d >= D[n - 1]) continue;
       let j = n < MAX_LIGHTS ? n++ : n - 1;
-      while (j > 0 && dist[j - 1] > d) { dist[j] = dist[j - 1]; order[j] = order[j - 1]; j--; }
-      dist[j] = d; order[j] = i;
+      while (j > 0 && D[j - 1] > d) { D[j] = D[j - 1]; O[j] = O[j - 1]; j--; }
+      D[j] = d; O[j] = i;
     }
     const pos = this.dropU.uLightPos.value as Vector4[];
     const col = this.dropU.uLightCol.value as Vector4[];
     const dir = this.dropU.uLightDir.value as Vector3[];
     for (let i = 0; i < n; i++) {
-      const l = L[order[i]] as PointLight & SpotLight & { isSpotLight?: boolean };
+      if (O[i] >= L.length) {
+        const e = ext(O[i] - L.length);
+        const I = e.intensity;
+        pos[i].set(e.position.x, e.position.y, e.position.z, e.range ?? 0);
+        col[i].set(e.color.r * I, e.color.g * I, e.color.b * I, e.direction && e.angle !== undefined ? Math.cos(e.angle) : -2);
+        if (e.direction) dir[i].copy(e.direction).normalize();
+        continue;
+      }
+      const l = L[O[i]] as PointLight & SpotLight & { isSpotLight?: boolean };
       l.getWorldPosition(this.tmp);
       pos[i].set(this.tmp.x, this.tmp.y, this.tmp.z, l.distance);
       col[i].set(l.color.r * l.intensity, l.color.g * l.intensity, l.color.b * l.intensity, l.isSpotLight ? Math.cos(l.angle) : -2);

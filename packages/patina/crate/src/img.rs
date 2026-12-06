@@ -416,7 +416,20 @@ pub fn finish(m: Mat) -> Vec<u8> {
     let cnt = (n * n) as f64;
     let mut mean = [0f64; 12];
     let mut intact = [0f64; 6];
+    // per tint layer mean albedo (linear) + tint of the intact state: references for live tints
+    let mut layer = [0f64; 8];
+    let mut intact_tint = 0f64;
     for i in 0..n * n {
+        let t = m.tint[i] as f64;
+        layer[0] += m.r[i] as f64 * t;
+        layer[1] += m.g[i] as f64 * t;
+        layer[2] += m.b[i] as f64 * t;
+        layer[3] += t;
+        layer[4] += m.r[i] as f64 * (1.0 - t);
+        layer[5] += m.g[i] as f64 * (1.0 - t);
+        layer[6] += m.b[i] as f64 * (1.0 - t);
+        layer[7] += 1.0 - t;
+        intact_tint += t * (1.0 - m.feat[i]) as f64;
         let vals = [m.r[i], m.g[i], m.b[i], (m.h[i] - hmin) * hs, nx[i] * 0.5 + 0.5, ny[i] * 0.5 + 0.5, m.rough[i], ao[i], m.wear[i], m.feat[i], m.metal[i], m.tint[i]];
         for k in 0..12 {
             mean[k] += vals[k] as f64;
@@ -448,6 +461,13 @@ pub fn finish(m: Mat) -> Vec<u8> {
     header[25] = m.hide_mul[0];
     header[26] = m.hide_mul[1];
     header[27] = m.hide_mul[2];
+    // 28: tint of the intact (un-revealed) state; 29..31 / 32..34: mean linear albedo of the
+    // primary / secondary tint layer (live `color` / `color2` references; 0 if the layer is absent)
+    header[28] = (intact_tint / iw) as f32;
+    for k in 0..3 {
+        header[29 + k] = (layer[k] / layer[3].max(1e-9)) as f32;
+        header[32 + k] = (layer[4 + k] / layer[7].max(1e-9)) as f32;
+    }
 
     // --- mip chain --------------------------------------------------------------------------------
     // Per level we keep un-normalised mean normals (so averaging is exact over the footprint),

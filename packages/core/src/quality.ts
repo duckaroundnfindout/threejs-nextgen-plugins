@@ -70,7 +70,8 @@ function classifyRenderer(r: string, mobile: boolean): { cap: QualityTier; hint:
   return { cap, hint, software: false };
 }
 
-const BENCH_FRAG = /* glsl */ `
+/** @internal Shared with the SlowGpuEffect debug effect (same loop = same calibration). */
+export const BENCH_FRAG = /* glsl */ `
 precision highp float;
 in vec2 vUv;
 out vec4 o;
@@ -84,7 +85,8 @@ void main() {
   }
   o = vec4(a, 1.0);
 }`;
-const BENCH_VERT = /* glsl */ `
+/** @internal */
+export const BENCH_VERT = /* glsl */ `
 in vec3 position;
 out vec2 vUv;
 void main() { vUv = position.xy * 0.5 + 0.5; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
@@ -93,7 +95,9 @@ void main() { vUv = position.xy * 0.5 + 0.5; gl_Position = vec4(position.xy, 0.0
 // measured 350-960 while other GPU jobs were running; BENCH_REF is the uncontended estimate.
 // Thresholds are fractions of it, set from published FP32 throughput ratios (RTX 3060 ~0.16x,
 // GTX 1060 ~0.05x, Iris Xe ~0.025x, UHD 620 ~0.005x of a 4090). Only the 4090 point is
-// measured; the other bands are estimates. Because a busy GPU under-scores, a renderer string
+// measured; the other bands are estimates. Second measured point: Radeon 610M iGPU (2 CUs,
+// ~0.007x the 4090's FP32) scores 11 -> 'low'; the governor then held 60 fps at low@0.75 (Horde)
+// and potato@0.60 (Horde + Lens), so the band edges look right to within one tier. Because a busy GPU under-scores, a renderer string
 // that identifies a strong GPU limits the drop to one tier below its hint.
 const BENCH_REF = 1000;
 const BENCH_THRESH: Array<[number, QualityTier]> = [[0.3, 'ultra'], [0.1, 'high'], [0.035, 'medium'], [0.01, 'low']];
@@ -137,7 +141,11 @@ export function detectGpuTier(renderer: WebGLRenderer, options: { benchmark?: bo
   return info;
 }
 
-function benchmark(renderer: WebGLRenderer): number {
+/**
+ * @internal Fragment throughput of BENCH_FRAG in Mpixel-iterations per ms (blocking, ~10-30 ms).
+ * Used by detectGpuTier and to calibrate SlowGpuEffect.
+ */
+export function benchmark(renderer: WebGLRenderer): number {
   const size = 512;
   const target = new WebGLRenderTarget(size, size, { type: HalfFloatType, format: RGBAFormat, depthBuffer: false });
   const mat = new RawShaderMaterial({ glslVersion: GLSL3, vertexShader: BENCH_VERT, fragmentShader: BENCH_FRAG, uniforms: { uIter: { value: 4 } }, depthTest: false, depthWrite: false });
@@ -221,6 +229,11 @@ export interface QualityGovernorStats {
   source: 'gpu' | 'cpu';
   changes: number;
   lastAction: string;
+  /**
+   * What limits the frame rate: 'gpu' (over budget: the governor cuts), 'cpu' (frames missed with
+   * the GPU mostly idle: the governor holds), 'none'.
+   */
+  bound: 'gpu' | 'cpu' | 'none';
 }
 
 /** Minimal view of the pipeline the governor needs (avoids a circular type import). */
@@ -241,11 +254,16 @@ const START_SCALE: Record<QualityTier, [number, number]> = {
   potato: [0.5, 0.7], low: [0.6, 0.8], medium: [0.75, 0.9], high: [0.9, 1], ultra: [1, 1],
 };
 
+/** The render scale a tier starts at (what `autoQuality` uses; handy for fixed tiers). */
+export function tierRenderScale(tier: QualityTier, upscaler: boolean): number {
+  return START_SCALE[tier][upscaler ? 0 : 1];
+}
+
 export class QualityGovernor {
   enabled = true;
   targetFps: number;
   readonly gpu: GpuTierInfo | null;
-  readonly stats: QualityGovernorStats = { gpuMs: -1, frameMs: 0, load: 0, source: 'cpu', changes: 0, lastAction: 'start' };
+  readonly stats: QualityGovernorStats = { gpuMs: -1, frameMs: 0, load: 0, source: 'cpu', changes: 0, lastAction: 'start', bound: 'none' };
   minTier: QualityTier;
   maxTier: QualityTier;
   adaptTiers: boolean;
@@ -350,7 +368,11 @@ export class QualityGovernor {
     const missed = st.frameMs > budget * 1.12;
     const gpuLoad = gpu ? st.gpuMs / budget : 0;
     st.load = gpu ? Math.max(gpuLoad, missed ? st.frameMs / budget : 0) : st.frameMs / budget;
-    const over = missed || (gpu && gpuLoad > 0.92);
+    // missed frames while the GPU is mostly idle: the bottleneck is the CPU (or another GPU
+    // client); cutting GPU quality would not help, so hold (neither step down nor up)
+    const cpuBound = gpu && missed && gpuLoad < 0.75;
+    st.bound = cpuBound ? 'cpu' : missed || gpuLoad > 0.92 ? 'gpu' : 'none';
+    const over = (missed && !cpuBound) || (gpu && gpuLoad > 0.92);
     const under = gpu ? gpuLoad < 0.7 && !missed : st.frameMs < budget * 1.04;
     this.overT = over ? this.overT + dt : Math.max(0, this.overT - dt * 0.5);
     this.underT = under ? this.underT + dt : 0;

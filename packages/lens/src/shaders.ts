@@ -230,24 +230,20 @@ void main() {
   // aux.y < 0 marks "an overlay (rain) crossed this pixel recently": its luma oscillation is not
   // flicker of the scene, and widening the box there is exactly what leaves rain trails.
   float rmem = max(max(-aux.y, 0.0) - 0.125, react);
-#ifndef LOW_QUALITY
   float fl = max(aux.y, 0.0) * uAntiFlicker * stat * stat;
   vec3 fe = vec3(fl, fl * 0.25, fl * 0.25);
   bmin -= fe; bmax += fe;
-#endif
 
   // Locks (thin-feature preservation, cf. FSR2): when the nearest input sample is a 1-texel
   // ridge (wire, fence slat, specular glint), remember its luma for a few frames and keep the
   // clip box open towards it, so phases in which the jitter misses the feature do not erase it
   // from history. Locks follow the reprojection, die on disocclusion and fade with speed.
   float yc = ys[4], ridge = 0.0;
-#ifndef LOW_QUALITY
   for (int i = 0; i < 4; i++) {
     float a = ys[i], b = ys[8 - i];
     float d1 = yc - a, d2 = yc - b;
     if (d1 * d2 > 0.0) ridge = max(ridge, min(abs(d1), abs(d2)) / (0.08 + max(yc, max(a, b))));
   }
-#endif
   vec2 dk = (vec2(kc) + 0.5 - sp) * uCovScale;
   float nearW = exp(-2.29 * dot(dk, dk));
   // aux.z packs lock strength (fraction) + 2 x consecutive frames the lock luma was missing

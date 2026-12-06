@@ -43,7 +43,7 @@ export interface CarOptions {
   forward?: 'x' | 'z';
   /** Switch to the low-detail `_lod1` meshes beyond `lodDistance`. Default true. */
   lod?: boolean;
-  /** Camera distance (m) at which LOD1 takes over. Default 28. */
+  /** Camera distance (m) at which LOD1 takes over. Default 60. */
   lodDistance?: number;
 }
 
@@ -224,7 +224,7 @@ export async function loadCars(names: string[] = CAR_NAMES, base = './showcase/'
       l0.name = 'lod0'; l1.name = 'lod1';
       for (const c of [...carNode.children]) (lod1.includes(c) ? l1 : l0).add(c);
       lod.addLevel(l0, 0);
-      lod.addLevel(l1, o.lodDistance ?? 28);
+      lod.addLevel(l1, o.lodDistance ?? 60);
       carNode.add(lod);
     }
     let root = inner;

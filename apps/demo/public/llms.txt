@@ -136,10 +136,10 @@ renderer.setAnimationLoop(() => {
 
 ### Automatic quality (core)
 - `pipeline.autoQuality({ targetFps: 60 })` picks a starting tier from the GPU (`detectGpuTier(renderer)`) and then adjusts render scale and tier (`potato low medium high ultra`) to hold the frame rate. `pipeline.setQualityTier(tier)` sets it by hand; `autoQuality(false)` stops it.
-- Tier thresholds are calibrated on one desktop GPU only.
+- Tested on one desktop GPU, one integrated GPU and an emulated slow GPU; not on phones.
 
 ### Patina
-- `patina.surface(kind, { wear, color, scale, projection: 'triplanar' | 'top' })` returns a `MeshStandardMaterial`. Kinds: `asphalt concrete kerb pavers brick plaster paintedMetal corrugated rust planks tiles gravel grass`.
+- `patina.surface(kind, { wear, color, scale, projection: 'triplanar' | 'top' })` returns a `MeshStandardMaterial`. Kinds: `asphalt concrete kerb pavers brick plaster paintedMetal corrugated rust planks tiles gravel grass sand dirt rock snow mud`.
 - `patina.upgrade(root, { CarPaint: { kind: 'carPaint', color: '#8a1420' }, CarRubber: 'rubber', CarChrome: 'chrome' })` upgrades materials by name. Hero kinds: `carPaint glass rubber chrome brushed trim neon`.
 - `patina.decals.add({ type, position: [x, y, z], size, rotation, color })`. Types include `line arrow crack oil manhole drain puddle graffiti poster`.
 - `await patina.bakeWeathering(staticRoot, { voxel: 0.15 })` adds geometry-aware dirt and streaks.

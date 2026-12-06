@@ -67,7 +67,8 @@ export class Shadows {
   private readonly pass: FullscreenPass;
   private readonly bakedSun = new Vector3(0, -1, 0);
   private readonly pendingSun = new Vector3();
-  readonly shadowTarget: WebGLRenderTarget | null;
+  shadowTarget: WebGLRenderTarget | null;
+  private pendingResize: WebGLRenderTarget | null = null;
   readonly shadowCamera = new OrthographicCamera(-1, 1, 1, -1, 1, 6000);
   private readonly lastCenter = new Vector3(1e9, 0, 0);
   private readonly lastSun = new Vector3();
@@ -81,21 +82,44 @@ export class Shadows {
   stats = { horizonBakes: 0, shadowMs: 0 };
 
   constructor(private shared: SharedUniforms, private q: QualitySettings, private terrain: TerrainMesh) {
-    const hr = q.horizonRes;
-    const mk = () => {
-      const t = new WebGLRenderTarget(hr, hr, { type: HalfFloatType, format: RGFormat, depthBuffer: false, generateMipmaps: false, minFilter: LinearFilter, magFilter: LinearFilter, wrapS: MirroredRepeatWrapping, wrapT: MirroredRepeatWrapping });
-      return t;
-    };
-    this.horizon = [mk(), mk()];
+    this.horizon = [this.mkHorizon(q.horizonRes), this.mkHorizon(q.horizonRes)];
     this.pass = new FullscreenPass({ fragmentShader: HORIZON_FRAG, uniforms: { ...shared.u, uSun: { value: new Vector3() }, uSteps: { value: q.horizonRes >= 1024 ? 112 : 80 } } });
-    if (q.shadowRes > 0) {
-      const dt = new DepthTexture(q.shadowRes, q.shadowRes, FloatType);
-      dt.compareFunction = LessEqualCompare;
-      dt.minFilter = dt.magFilter = LinearFilter;
-      this.shadowTarget = new WebGLRenderTarget(q.shadowRes, q.shadowRes, { depthBuffer: true, depthTexture: dt, generateMipmaps: false, minFilter: NearestFilter, magFilter: NearestFilter });
-      shared.u.vdShadowMap.value = dt;
-    } else {
-      this.shadowTarget = null;
+    this.shadowTarget = this.mkShadow(q.shadowRes);
+  }
+
+  private mkHorizon(hr: number): WebGLRenderTarget {
+    return new WebGLRenderTarget(hr, hr, { type: HalfFloatType, format: RGFormat, depthBuffer: false, generateMipmaps: false, minFilter: LinearFilter, magFilter: LinearFilter, wrapS: MirroredRepeatWrapping, wrapT: MirroredRepeatWrapping });
+  }
+
+  private mkShadow(res: number): WebGLRenderTarget | null {
+    if (res <= 0) { this.shared.u.vdShadowMap.value = null; return null; }
+    const dt = new DepthTexture(res, res, FloatType);
+    dt.compareFunction = LessEqualCompare;
+    dt.minFilter = dt.magFilter = LinearFilter;
+    const t = new WebGLRenderTarget(res, res, { depthBuffer: true, depthTexture: dt, generateMipmaps: false, minFilter: NearestFilter, magFilter: NearestFilter });
+    this.shared.u.vdShadowMap.value = dt;
+    return t;
+  }
+
+  /** Reallocate targets after a quality change (horizon map is rebuilt progressively). */
+  applyQuality(): void {
+    const q = this.q;
+    if (this.horizon[0].width !== q.horizonRes) {
+      // keep showing the old map until the new one is complete
+      const keep = this.horizon[this.front];
+      this.horizon[1 - this.front].dispose();
+      this.horizon[1 - this.front] = this.mkHorizon(q.horizonRes);
+      this.pendingResize = keep;
+      this.strip = -1;
+      this.bakedSun.set(0, -1, 0);
+      this.pass.uniforms.uSteps.value = q.horizonRes >= 1024 ? 112 : 80;
+    }
+    const cur = this.shadowTarget?.width ?? 0;
+    if (cur !== q.shadowRes) {
+      this.shadowTarget?.depthTexture?.dispose();
+      this.shadowTarget?.dispose();
+      this.shadowTarget = this.mkShadow(q.shadowRes);
+      this.lastCenter.set(1e9, 0, 0);
     }
   }
 
@@ -126,6 +150,14 @@ export class Shadows {
       this.front = 1 - this.front;
       this.bakedSun.copy(this.pendingSun);
       this.shared.u.vdHorizonTex.value = this.horizon[this.front].texture;
+      if (this.pendingResize) {
+        // finish a resolution change: the other buffer still has the old size
+        const i = 1 - this.front;
+        if (this.horizon[i] === this.pendingResize) { this.horizon[i].dispose(); this.horizon[i] = this.mkHorizon(this.q.horizonRes); }
+        this.pendingResize = null;
+        this.strip = -1;
+        this.bakedSun.set(0, -1, 0);
+      }
       this.stats.horizonBakes++;
       if (this.stats.horizonBakes === 1) {
         // first bake: fill the other buffer too so the first swap is seamless
