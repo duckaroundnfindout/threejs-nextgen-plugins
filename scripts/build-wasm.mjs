@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const all = ['strata', 'lumina', 'atmos', 'horde'];
+const all = ['strata', 'lumina', 'atmos', 'horde', 'patina'];
 const names = process.argv.slice(2).length ? process.argv.slice(2) : all;
 
 for (const name of names) {

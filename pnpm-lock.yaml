@@ -35,6 +35,9 @@ importers:
       '@threejs-nextgen/lumina':
         specifier: workspace:*
         version: link:../../packages/lumina
+      '@threejs-nextgen/patina':
+        specifier: workspace:*
+        version: link:../../packages/patina
       '@threejs-nextgen/strata':
         specifier: workspace:*
         version: link:../../packages/strata

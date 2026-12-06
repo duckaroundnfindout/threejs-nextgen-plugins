@@ -15,5 +15,9 @@ name = "nextgen-lumina"
 version = "0.1.0"
 
 [[package]]
+name = "nextgen-patina"
+version = "0.1.0"
+
+[[package]]
 name = "nextgen-strata"
 version = "0.1.0"
